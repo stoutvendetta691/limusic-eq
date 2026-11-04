@@ -905,7 +905,7 @@ pub fn run() {
                 .body(webview::HARNESS_HTML.as_bytes())
                 .expect("static harness response")
         })
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(updater_plugin())
         .plugin(tauri_plugin_process::init())
         // Folder picker for the local-music library (local.rs).
         .plugin(tauri_plugin_dialog::init())
@@ -1752,6 +1752,23 @@ impl PositionThrottle {
             return true;
         }
         false
+    }
+}
+
+/// The updater, or in the portable build an empty plugin in its place. A portable copy must never
+/// download and run an installer over itself (or install upstream Limusic over this build), so its
+/// updater has no commands at all: every update entry point in the UI fails closed, and the UI
+/// itself does not offer them (`PORTABLE` in ui/src/lib/updater.svelte.ts).
+fn updater_plugin() -> impl tauri::plugin::Plugin<tauri::Wry> {
+    #[cfg(feature = "portable")]
+    {
+        // `Value` accepts the `plugins.updater` block in tauri.conf.json. With the default `()`
+        // config type, startup would fail to deserialize it.
+        tauri::plugin::Builder::<tauri::Wry, serde_json::Value>::new("updater").build()
+    }
+    #[cfg(not(feature = "portable"))]
+    {
+        tauri_plugin_updater::Builder::new().build()
     }
 }
 

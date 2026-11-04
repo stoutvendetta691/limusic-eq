@@ -908,7 +908,9 @@
 			"discord_button": "Open Discord",
 			"kofi": "Buy me a coffee",
 			"kofi_hint": "Limusic is free and stays free. Ko-fi is there if you feel like chipping in.",
-			"kofi_button": "Open Ko-fi"
+			"kofi_button": "Open Ko-fi",
+			"portable_build": "Portable Limusic PEQ build with a parametric EQ. Settings and presets are stored in {dir}",
+			"portable_no_updates": "This is the portable Limusic PEQ build. It does not update itself: to update, replace its folder with a newer portable build."
 		},
 		"discord": {
 			"enable": "Rich Presence",

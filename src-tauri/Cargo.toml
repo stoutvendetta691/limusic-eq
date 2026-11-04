@@ -114,3 +114,7 @@ libc = "0.2"
 webkit2gtk = { version = "2.0", features = ["v2_40"] }
 # Holding off suspend while playing (inhibit.rs, #347). Already in the tree through notify-rust.
 zbus = "5"
+
+[features]
+# The unzip-and-run Windows build (scripts/build-portable.ps1): no self-update, its own app id.
+portable = []

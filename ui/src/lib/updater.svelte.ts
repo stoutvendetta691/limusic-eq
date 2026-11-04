@@ -28,7 +28,13 @@ export const updateState = $state({
 // The resolved handle to download; kept out of reactive state (it's not serializable/renderable).
 let pending: Update | null = null;
 
+/** The unzip-and-run Windows build (scripts/build-portable.ps1 sets this). It never checks for,
+ *  downloads or installs an update: an installer run over it would replace this build with upstream
+ *  Limusic. Its backend has no updater commands either, so this is the first of two locks. */
+export const PORTABLE = import.meta.env.VITE_LIMUSIC_PORTABLE === '1';
+
 async function look(): Promise<boolean> {
+	if (PORTABLE) return false;
 	let u: Update | null;
 	const beta = (await getSettings()).update_channel === 'beta';
 	const current = await getVersion();
@@ -112,6 +118,7 @@ export function availableMessage(a: { version: string; rollback: boolean }): str
  *  is running. With `update_banner` off the check is skipped entirely (no banner, no request),
  *  leaving Settings > About > Check for updates as the only way to find one. */
 export async function checkForUpdatesQuiet() {
+	if (PORTABLE) return;
 	try {
 		if (updateState.available) return; // one is already on screen; don't re-fetch behind it
 		if ((await getSettings()).update_banner === 'false') return;
@@ -131,6 +138,7 @@ export async function recheckForUpdates() {
 /** From Settings: return the outcome so the modal can show it inline (a toast renders behind the
  *  dialog). `error` picks the Alert variant. */
 export async function checkForUpdatesInteractive(): Promise<{ message: string; error: boolean }> {
+	if (PORTABLE) return { message: t('settings.about.portable_no_updates'), error: false };
 	updateState.checking = true;
 	try {
 		if (await look()) return { message: availableMessage(updateState.available!), error: false };
@@ -153,7 +161,7 @@ export function openDownloadPage() {
 
 /** Download + install the pending update, then relaunch into the new version. */
 export async function installUpdate() {
-	if (!pending) return;
+	if (PORTABLE || !pending) return;
 	updateState.installing = true;
 	try {
 		// Re-read the manifest first. A banner can sit on screen for hours, and an installer replaced

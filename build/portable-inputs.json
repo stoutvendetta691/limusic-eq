@@ -1,0 +1,25 @@
+{
+  "comment": "Pinned inputs for scripts/build-portable.ps1. Change a pin only together with its hash.",
+  "tauriCli": "2.11.5",
+  "upstream": {
+    "repo": "https://github.com/SimoHypers/limusic",
+    "tag": "v1.4.0-rc.4",
+    "commit": "d1937ecc5ddee25fb84222141b7bc67d762dec3d"
+  },
+  "libmpv": {
+    "url": "https://github.com/SimoHypers/limusic/releases/download/deps/libmpv-2-x86_64-20260610-git-304426c.7z",
+    "archiveSha256": "af708edcdf6ed12ac7b2bb31b4cbeba0bf7d4eef345a715ef5de782c0ddd6671",
+    "dllSha256": "5c876d79e070529128331591b48f87846fb30557f19c11280df9c6ee9b6dbafa",
+    "mpv": "v0.41.0-744-g304426c39",
+    "ffmpeg": "N-124930-g2576e0943",
+    "source": "shinchiro/mpv-winbuild-cmake build of 2026-06-10, repackaged by upstream Limusic"
+  },
+  "systemDlls": [
+    "advapi32.dll", "avicap32.dll", "avrt.dll", "bcrypt.dll", "bcryptprimitives.dll",
+    "cfgmgr32.dll", "comctl32.dll", "crypt32.dll", "d2d1.dll", "dwmapi.dll", "dwrite.dll",
+    "gdi32.dll", "imm32.dll", "iphlpapi.dll", "kernel32.dll", "normaliz.dll", "ntdll.dll",
+    "ole32.dll", "oleaut32.dll", "opengl32.dll", "propsys.dll", "secur32.dll", "setupapi.dll",
+    "shcore.dll", "shell32.dll", "shlwapi.dll", "user32.dll", "userenv.dll", "uxtheme.dll",
+    "version.dll", "winmm.dll", "wldap32.dll", "ws2_32.dll"
+  ]
+}

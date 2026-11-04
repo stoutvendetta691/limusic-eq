@@ -31,3 +31,6 @@ rustypipe_reports/
 /plans
 scripts/bench.sh
 scripts/triage.py
+
+# Portable ZIP output (scripts/build-portable.ps1)
+/dist/

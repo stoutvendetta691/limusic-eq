@@ -3126,6 +3126,10 @@ pub async fn release_notes() -> Result<Vec<ReleaseNote>, String> {
 /// Reads the same `Env::appimage` the updater plugin decides on, so the two cannot disagree.
 #[tauri::command]
 pub fn can_self_update(app: tauri::AppHandle) -> bool {
+    // The portable build never updates itself; see `updater_plugin` in lib.rs.
+    if cfg!(feature = "portable") {
+        return false;
+    }
     #[cfg(target_os = "linux")]
     {
         use tauri::Manager;
@@ -3168,6 +3172,9 @@ pub struct BetaUpdate {
 /// by itself, so a lower version there is a beta rollback somebody made on purpose.
 #[tauri::command]
 pub async fn check_beta_update(webview: tauri::Webview) -> Result<Option<BetaUpdate>, String> {
+    if cfg!(feature = "portable") {
+        return Err("Updates are turned off in the portable build".into());
+    }
     use tauri::Manager;
     use tauri_plugin_updater::UpdaterExt;
     // GitHub's edge caches the download redirect for up to an hour (it carries a one-hour signed

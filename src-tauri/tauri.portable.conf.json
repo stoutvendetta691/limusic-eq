@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Limusic PEQ",
+  "identifier": "com.limusic.peq.portable",
+  "build": {
+    "beforeBuildCommand": ""
+  },
+  "bundle": {
+    "active": false,
+    "createUpdaterArtifacts": false
+  }
+}

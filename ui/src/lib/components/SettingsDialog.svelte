@@ -55,9 +55,11 @@
 		checkForUpdatesInteractive,
 		installUpdate,
 		openDownloadPage,
-		recheckForUpdates
+		recheckForUpdates,
+		PORTABLE
 	} from '$lib/updater.svelte';
 	import { getVersion } from '@tauri-apps/api/app';
+	import { appDataDir } from '@tauri-apps/api/path';
 	import { t, tEn, setLocale, currentLocale, LOCALES, type TranslationKey } from '$lib/i18n.svelte';
 	import { SETTINGS, indexSettings, type SettingEntry, type SettingsTab } from '$lib/settings-search';
 	import { match } from '$lib/localsearch';
@@ -122,6 +124,9 @@
 	let clearing = $state(false);
 	let version = $state('');
 	getVersion().then((v) => (version = v));
+	// The portable build says what it is and where its data lives, since it has no installer entry.
+	let dataDir = $state('');
+	if (PORTABLE) appDataDir().then((d) => (dataDir = d), () => {});
 	// Release candidates ship only what the updater installs, so an .rpm, .deb or AUR install has
 	// nothing to take from the beta channel. Shown in dev, which is never the AppImage either.
 	let betaAvailable = $state(import.meta.env.DEV);
@@ -1312,6 +1317,11 @@
 							<p class="mt-1.5 max-w-prose text-xs leading-relaxed text-muted-foreground">
 								{t('settings.about.description')}
 							</p>
+							{#if PORTABLE}
+								<p class="mt-1.5 max-w-prose text-xs leading-relaxed break-all text-muted-foreground">
+									{t('settings.about.portable_build', { dir: dataDir || '…' })}
+								</p>
+							{/if}
 						</div>
 
 						<section class={GROUP}>
