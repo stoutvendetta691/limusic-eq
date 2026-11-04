@@ -1,0 +1,13 @@
+# HIFIMAN HE400se, oratory1990 EQ to the Harman AE/OE 2018 target, PDF dated 23 May 2022.
+# Hand-converted from the PDF table by the user (see docs/PEQ.md): LOW_SHELF -> LSC,
+# PEAK -> PK, HIGH_SHELF -> HSC, Q column used as given, bands 9-10 blank in the source.
+# User-supplied data for tests only. The app ships no built-in preset.
+Preamp: -9.3 dB
+Filter 1: ON LSC Fc 30 Hz Gain 3.8 dB Q 0.71
+Filter 2: ON LSC Fc 105 Hz Gain 5.5 dB Q 0.71
+Filter 3: ON PK Fc 600 Hz Gain 0.4 dB Q 1.40
+Filter 4: ON PK Fc 950 Hz Gain -2.3 dB Q 1.40
+Filter 5: ON PK Fc 1900 Hz Gain 7.0 dB Q 1.20
+Filter 6: ON PK Fc 2950 Hz Gain -1.2 dB Q 3.50
+Filter 7: ON PK Fc 8000 Hz Gain -1.0 dB Q 6.00
+Filter 8: ON HSC Fc 10000 Hz Gain 1.0 dB Q 0.71

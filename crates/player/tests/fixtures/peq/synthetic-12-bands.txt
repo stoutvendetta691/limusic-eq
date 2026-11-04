@@ -1,0 +1,17 @@
+# Synthetic stress curve: 12 active bands, both shelf directions, extreme allowed Q,
+# a near-20 Hz high-Q cut, an OFF band and a zero-gain band. Not a real headphone preset.
+Preamp: -12.0 dB
+Filter 1: ON LSC Fc 40 Hz Gain 8.0 dB Q 0.50
+Filter 2: ON LSC Fc 250 Hz Gain -4.0 dB Q 1.10
+Filter 3: ON PK Fc 22 Hz Gain -6.0 dB Q 4.00
+Filter 4: ON PK Fc 180 Hz Gain 2.5 dB Q 0.30
+Filter 5: ON PK Fc 700 Hz Gain -3.0 dB Q 2.00
+Filter 6: ON PK Fc 1500 Hz Gain 4.0 dB Q 50.00
+Filter 7: ON PK Fc 2600 Hz Gain -5.5 dB Q 3.00
+Filter 8: ON PK Fc 4200 Hz Gain 3.0 dB Q 0.05
+Filter 9: ON PK Fc 6300 Hz Gain -7.0 dB Q 8.00
+Filter 10: OFF PK Fc 7000 Hz Gain 12.0 dB Q 1.00
+Filter 11: ON PK Fc 9000 Hz Gain 0.0 dB Q 1.00
+Filter 12: ON HSC Fc 8000 Hz Gain -3.0 dB Q 0.71
+Filter 13: ON HSC Fc 14000 Hz Gain 5.0 dB Q 0.90
+Filter 14: ON PK Fc 15500 Hz Gain -2.0 dB Q 6.00

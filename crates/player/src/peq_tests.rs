@@ -1,0 +1,242 @@
+//! The parametric EQ through real libmpv: rendered with `ao=pcm` to float samples and measured,
+//! never inferred from the filter string. The yardstick is `peq::dsp::response_db`, an
+//! independent RBJ cookbook implementation, not the graph generator.
+use super::*;
+use crate::peq::{apo, dsp, Curve};
+use std::{collections::HashMap, path::Path, time::Instant};
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/peq");
+
+fn fixture(name: &str) -> Curve {
+    apo::parse(&std::fs::read(Path::new(FIXTURES).join(name)).unwrap()).unwrap()
+}
+
+fn wait_for(label: &str, timeout: f64, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out: {label}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Stereo 32-bit float WAV at `rate`, the same `signal` on both channels.
+fn float_wav(path: &Path, rate: u32, frames: usize, mut signal: impl FnMut(usize) -> f32) {
+    let bytes = (frames * 8) as u32;
+    let mut data = Vec::with_capacity(bytes as usize + 44);
+    data.extend_from_slice(b"RIFF");
+    data.extend_from_slice(&(bytes + 36).to_le_bytes());
+    data.extend_from_slice(b"WAVEfmt \x10\0\0\0\x03\0\x02\0");
+    data.extend_from_slice(&rate.to_le_bytes());
+    data.extend_from_slice(&(rate * 8).to_le_bytes());
+    data.extend_from_slice(b"\x08\0\x20\0data");
+    data.extend_from_slice(&bytes.to_le_bytes());
+    for n in 0..frames {
+        let v = signal(n).to_le_bytes();
+        data.extend_from_slice(&v);
+        data.extend_from_slice(&v);
+    }
+    std::fs::write(path, data).unwrap();
+}
+
+/// Play `input` through a fresh player with `setup` applied, into raw float PCM at `rate`.
+/// Returns (left, right).
+fn render(
+    dir: &Path,
+    input: &Path,
+    rate: u32,
+    setup: impl FnOnce(&Player),
+) -> (Vec<f64>, Vec<f64>) {
+    let p = Player::new(dir.to_str().unwrap()).unwrap();
+    let output = dir.join(format!("render-{}.pcm", rate));
+    let _ = std::fs::remove_file(&output);
+    let mpv = p.mpv();
+    mpv.set_property("ao", "pcm").unwrap();
+    mpv.set_property("ao-pcm-file", output.to_str().unwrap()).unwrap();
+    mpv.set_property("ao-pcm-waveheader", false).unwrap();
+    mpv.set_property("audio-format", "float").unwrap();
+    mpv.set_property("audio-samplerate", rate as i64).unwrap();
+    mpv.set_property("audio-channels", "stereo").unwrap();
+    mpv.set_property("keep-open", true).unwrap();
+    mpv.set_property("pause", true).unwrap();
+    setup(&p);
+    p.load(input.to_str().unwrap(), &HashMap::new(), None, None).unwrap();
+    p.play().unwrap();
+    wait_for("render EOF", 20.0, || p.mpv().get_property::<bool>("eof-reached").unwrap_or(false));
+    p.stop().unwrap();
+    wait_for("render unload", 2.0, || p.mpv().get_property::<String>("path").is_err());
+    let raw = std::fs::read(&output).unwrap();
+    let samples: Vec<f64> =
+        raw.chunks_exact(4).map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f64).collect();
+    (
+        samples.iter().step_by(2).copied().collect(),
+        samples.iter().skip(1).step_by(2).copied().collect(),
+    )
+}
+
+/// |DFT| of `x` at `freq`, in dB, scaled by the input impulse height.
+fn measured_db(x: &[f64], rate: f64, freq: f64, impulse: f64) -> f64 {
+    // The impulse response has died away long before the render ends; skipping the silent tail
+    // keeps these measurements from starving the real-time playback tests running beside them.
+    let end = x.iter().rposition(|v| v.abs() > 1e-12).map_or(0, |i| i + 1);
+    let w = std::f64::consts::TAU * freq / rate;
+    let (mut re, mut im) = (0.0, 0.0);
+    for (n, v) in x[..end].iter().enumerate() {
+        let (s, c) = (w * n as f64).sin_cos();
+        re += v * c;
+        im -= v * s;
+    }
+    20.0 * (re.hypot(im) / impulse).log10()
+}
+
+/// Log-spaced 20 Hz to 16 kHz, plus every band's own Fc and its ±1/(2Q)-octave edges.
+fn probe_freqs(curve: &Curve) -> Vec<f64> {
+    let mut f: Vec<f64> = (0..=240).map(|i| 20.0 * 800f64.powf(i as f64 / 240.0)).collect();
+    for b in &curve.bands {
+        let edge = 2f64.powf(1.0 / (2.0 * b.q).max(0.02));
+        f.extend([b.freq, b.freq * edge, b.freq / edge]);
+    }
+    f.retain(|f| (20.0..=16_000.0).contains(f));
+    f
+}
+
+const IMPULSE: f64 = 0.25;
+
+/// Worst |measured - reference| in dB over [`probe_freqs`], and whether L and R were identical.
+fn response_error(dir: &Path, curve: &Curve, rate: u32) -> (f64, bool) {
+    let input = dir.join(format!("impulse-{rate}.wav"));
+    float_wav(&input, rate, rate as usize * 2, |n| if n == 0 { IMPULSE as f32 } else { 0.0 });
+    let chain = dsp::filter_chain(curve);
+    let (left, right) = render(dir, &input, rate, |p| p.set_peq(chain).unwrap());
+    assert!(left.len() >= rate as usize, "short render: {} samples", left.len());
+    let worst = probe_freqs(curve)
+        .into_iter()
+        .map(|f| {
+            (measured_db(&left, rate as f64, f, IMPULSE) - dsp::response_db(curve, rate as f64, f))
+                .abs()
+        })
+        .fold(0.0, f64::max);
+    (worst, left == right)
+}
+
+#[test]
+fn rendered_response_matches_the_reference_at_44k1_and_48k() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["he400se-oratory1990-harman2018.txt", "synthetic-12-bands.txt"] {
+        let curve = fixture(name);
+        for rate in [44_100, 48_000] {
+            let (worst, same) = response_error(dir.path(), &curve, rate);
+            println!("{name} @ {rate} Hz: worst error {worst:.2e} dB");
+            assert!(worst <= 0.5, "{name} @ {rate}: {worst} dB off the reference");
+            // The spec's bar is 0.5 dB; the double-precision filters should do far better, and
+            // a drift towards the bar would mean something changed underneath.
+            assert!(worst < 0.01, "{name} @ {rate}: {worst} dB, expected well under 0.01");
+            assert!(same, "{name} @ {rate}: left and right differ");
+        }
+    }
+}
+
+#[test]
+fn single_band_types_match_individually() {
+    use crate::peq::{Band, FilterType};
+    let dir = tempfile::tempdir().unwrap();
+    for (kind, freq, gain, q) in [
+        (FilterType::Peaking, 1000.0, 6.0, 1.41),
+        (FilterType::Peaking, 25.0, -9.0, 5.0),
+        (FilterType::LowShelf, 105.0, 5.5, 0.71),
+        (FilterType::LowShelf, 300.0, -6.0, 2.0),
+        (FilterType::HighShelf, 10_000.0, 1.0, 0.71),
+        (FilterType::HighShelf, 3000.0, -8.0, 0.4),
+    ] {
+        let curve = Curve {
+            preamp: 0.0,
+            bands: vec![Band { id: 1, enabled: true, kind, freq, gain, q, source: None }],
+        };
+        for rate in [44_100, 48_000] {
+            let (worst, _) = response_error(dir.path(), &curve, rate);
+            assert!(worst < 0.01, "{kind:?} {freq} Hz {gain} dB Q {q} @ {rate}: {worst} dB");
+        }
+    }
+}
+
+#[test]
+fn eq_off_is_the_untouched_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("noise.wav");
+    let mut seed = 1u32;
+    float_wav(&input, 48_000, 48_000, |_| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+    });
+    let curve = fixture("he400se-oratory1990-harman2018.txt");
+    let baseline = render(dir.path(), &input, 48_000, |_| {});
+    let toggled = render(dir.path(), &input, 48_000, |p| {
+        p.set_peq(dsp::filter_chain(&curve)).unwrap();
+        p.set_peq(None).unwrap();
+    });
+    assert_eq!(baseline, toggled, "EQ off must leave the samples bit-identical");
+    let on = render(dir.path(), &input, 48_000, |p| p.set_peq(dsp::filter_chain(&curve)).unwrap());
+    assert_ne!(baseline, on, "the EQ did nothing");
+}
+
+#[test]
+fn full_scale_tones_stay_under_the_estimated_peak() {
+    let dir = tempfile::tempdir().unwrap();
+    let curve = fixture("he400se-oratory1990-harman2018.txt");
+    let headroom = dsp::headroom(&curve);
+    assert_eq!(headroom.suggested_preamp, None, "{headroom:?}");
+    let ceiling = 10f64.powf(headroom.peak_db / 20.0);
+    for hz in [30.0, 105.0, 1900.0, 10_000.0, headroom.peak_hz] {
+        let input = dir.path().join(format!("tone-{hz}.wav"));
+        float_wav(&input, 48_000, 48_000, |n| {
+            (std::f64::consts::TAU * hz * n as f64 / 48_000.0).sin() as f32
+        });
+        let chain = dsp::filter_chain(&curve);
+        let (left, _) = render(dir.path(), &input, 48_000, |p| p.set_peq(chain).unwrap());
+        // Skip the filters' start-up transient; steady state is what the estimate describes.
+        let peak = left[4800..].iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!(peak <= ceiling * 1.001 && peak <= 1.0, "{hz} Hz: peak {peak}, estimate {ceiling}");
+    }
+}
+
+#[test]
+fn eq_keeps_its_place_while_other_effects_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = Player::new(dir.path().to_str().unwrap()).unwrap();
+    let chain = dsp::filter_chain(&fixture("synthetic-12-bands.txt")).unwrap();
+    let af = || p.mpv().get_property::<String>("af").unwrap();
+    p.set_pitch(2).unwrap();
+    p.set_peq(Some(chain.clone())).unwrap();
+    assert!(af().contains("rubberband") && af().contains("@peq"), "{}", af());
+    p.set_gain(Some(-4.0)).unwrap();
+    p.set_speed(1.25).unwrap();
+    let reverb = Reverb { enabled: true, ..Reverb::default() };
+    p.set_playback_params(1.25, 2, reverb).unwrap();
+    let now = af();
+    assert!(
+        now.contains("@peq") && now.contains("@reverb") && now.contains("volume=-4dB"),
+        "{now}"
+    );
+    assert!(now.find("@reverb").unwrap() < now.find("@peq").unwrap(), "EQ must come last: {now}");
+    assert_eq!(p.peq().as_deref(), Some(chain.as_str()));
+    // And taking the EQ out leaves everything else exactly as it was.
+    p.set_peq(None).unwrap();
+    let without = af();
+    p.set_peq(Some(chain)).unwrap();
+    p.set_peq(None).unwrap();
+    assert_eq!(af(), without);
+    assert!(!without.contains("@peq") && without.contains("@reverb"), "{without}");
+}
+
+#[test]
+fn rejected_eq_keeps_the_last_working_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = Player::new(dir.path().to_str().unwrap()).unwrap();
+    let good = dsp::filter_chain(&fixture("he400se-oratory1990-harman2018.txt")).unwrap();
+    p.set_peq(Some(good.clone())).unwrap();
+    let before = p.mpv().get_property::<String>("af").unwrap();
+    let graph = "equalizer=f=1000:t=q:w=1:g=3:no_such_option=1";
+    let bad = format!("@peq:lavfi=graph=%{}%{graph}", graph.len());
+    assert!(matches!(p.set_peq(Some(bad)), Err(Error::Peq(_))));
+    assert_eq!(p.peq().as_deref(), Some(good.as_str()));
+    assert_eq!(p.mpv().get_property::<String>("af").unwrap(), before);
+}

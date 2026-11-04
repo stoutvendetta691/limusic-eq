@@ -13,6 +13,7 @@ use libmpv2::mpv_node::MpvNode;
 use libmpv2::{Format, Mpv};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+pub mod peq;
 mod video;
 pub use video::{GlDisplay, Thumbnail, VideoRenderer};
 
@@ -32,6 +33,8 @@ pub enum Error {
     Reverb(String),
     #[error("Invalid playback effect values")]
     InvalidParams,
+    #[error("The equalizer couldn't be applied: {0}")]
+    Peq(String),
 }
 
 /// Events pumped from mpv's event thread. context/14 §player surface.
@@ -120,13 +123,16 @@ pub struct Player {
     events: Option<UnboundedReceiver<PlayerEvent>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AudioFilters {
     // Gain belongs to each track; effects belong to the listening session.
     gain: [Option<f64>; 2],
     speed: f64,
     semitones: i32,
     reverb: Reverb,
+    /// The parametric EQ's `@peq` entry (see [`peq::filter_chain`]), last in the chain. It
+    /// corrects the headphones, not the music, so it sits after every effect, nearest the output.
+    peq: Option<Arc<str>>,
 }
 
 /// Session reverb controls. Dry and wet are independent signal levels, not a crossfade.
@@ -424,6 +430,7 @@ impl Player {
                 speed: 1.0,
                 semitones: 0,
                 reverb: Reverb::default(),
+                peq: None,
             }),
             speed_bits: AtomicU64::new(1.0_f64.to_bits()),
             a: a.clone(),
@@ -828,14 +835,14 @@ impl Player {
 
     /// Tempo, 0.5–2.0. Rubber Band time-stretches without shifting pitch whenever speed != 1.
     pub fn set_speed(&self, speed: f64) -> Result<(), Error> {
-        let af = *self.decks.af.lock().unwrap();
+        let af = self.decks.af.lock().unwrap().clone();
         self.set_playback_params(speed, af.semitones, af.reverb)
     }
 
     /// Pitch shift in semitones, −12..=12 (one octave either way), via the rubberband filter.
     /// Independent of [`Self::set_speed`]: the same Rubber Band filter handles both controls.
     pub fn set_pitch(&self, semitones: i32) -> Result<(), Error> {
-        let af = *self.decks.af.lock().unwrap();
+        let af = self.decks.af.lock().unwrap().clone();
         self.set_playback_params(af.speed, semitones, af.reverb)
     }
 
@@ -864,8 +871,8 @@ impl Player {
         if reverb.enabled && reverb.wet != 0 {
             ensure_reverb_asset(&self.decks, reverb.preset)?;
         }
-        let previous = *af;
-        let wanted = AudioFilters { speed, semitones, reverb, ..previous };
+        let previous = af.clone();
+        let wanted = AudioFilters { speed, semitones, reverb, ..previous.clone() };
         for deck in 0..2 {
             // Audible Reverb embeds a fixed tempo in lavfi; other speed updates retain stretch state.
             let result = if previous.semitones == semitones
@@ -911,6 +918,52 @@ impl Player {
     pub fn playback_params(&self) -> (f64, i32, Reverb) {
         let af = self.decks.af.lock().unwrap();
         (af.speed, af.semitones, af.reverb)
+    }
+
+    /// Install (or with `None`, remove) the parametric EQ on both decks, leaving every other
+    /// filter exactly as it was. All or nothing: if mpv refuses the new chain on either deck, both
+    /// go back to the last working one and the error says so. `Ok` means mpv accepted the graph
+    /// (a playing deck builds it on the spot; a cold one is checked on a probe instance first).
+    pub fn set_peq(&self, chain: Option<String>) -> Result<(), Error> {
+        let mut af = self.decks.af.lock().unwrap();
+        let previous = af.clone();
+        let wanted = AudioFilters { peq: chain.map(Arc::from), ..previous.clone() };
+        if wanted.peq == previous.peq {
+            return Ok(());
+        }
+        // Checked on its own first, so a refusal is blamed on the EQ and not on whichever other
+        // effect happens to share the chain.
+        if let Some(peq) = &wanted.peq {
+            validate_lavfi(peq).map_err(|e| Error::Peq(e.to_string()))?;
+        }
+        for deck in 0..2 {
+            if let Err(e) = apply_filters(&self.decks, deck, &wanted) {
+                for rollback in 0..2 {
+                    let _ = apply_filters(&self.decks, rollback, &previous);
+                }
+                return Err(match e {
+                    Error::Mpv(e) => Error::Peq(e.to_string()),
+                    other => other,
+                });
+            }
+        }
+        *af = wanted;
+        Ok(())
+    }
+
+    /// The EQ entry currently in the chain, if any.
+    pub fn peq(&self) -> Option<String> {
+        self.decks.af.lock().unwrap().peq.as_deref().map(str::to_owned)
+    }
+
+    /// Sample rate of what the heard deck is decoding, once a file is open.
+    pub fn sample_rate(&self) -> Option<f64> {
+        self.decks
+            .active_mpv()
+            .get_property::<i64>("audio-params/samplerate")
+            .ok()
+            .filter(|r| *r > 0)
+            .map(|r| r as f64)
     }
 }
 
@@ -981,6 +1034,12 @@ fn apply_filters(decks: &Decks, deck: usize, af: &AudioFilters) -> Result<(), Er
         }
         chain.push_str(&stretch);
     }
+    if let Some(peq) = &af.peq {
+        if !chain.is_empty() {
+            chain.push(',');
+        }
+        chain.push_str(peq);
+    }
     set_filter_chain(mpv, &chain).map_err(|e| {
         if af.reverb.enabled {
             Error::Reverb(e.to_string())
@@ -997,7 +1056,8 @@ fn apply_filters(decks: &Decks, deck: usize, af: &AudioFilters) -> Result<(), Er
 fn set_filter_chain(mpv: &Mpv, chain: &str) -> Result<(), libmpv2::Error> {
     // `af set` initializes the graph and reports failure; writing the `af` property does not.
     // Cold decks only store the chain; probe effect graphs before accepting them.
-    let needs_probe = chain.contains("@reverb") || chain.contains(pitch_filter());
+    let needs_probe =
+        chain.contains("@reverb") || chain.contains("@peq") || chain.contains(pitch_filter());
     if needs_probe && mpv.get_property::<MpvNode>("audio-out-params").is_err() {
         validate_lavfi(chain)?;
     }
@@ -1647,6 +1707,9 @@ fn perceptual_to_mpv(percent: i64) -> f64 {
 
 #[cfg(test)]
 mod transition_tests;
+
+#[cfg(test)]
+mod peq_tests;
 
 #[cfg(test)]
 mod tests {
