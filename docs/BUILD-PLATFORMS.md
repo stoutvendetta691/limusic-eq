@@ -130,6 +130,41 @@ cargo tauri build --bundles deb   # → target/release/bundle/deb/limusic_*.deb
 - Media keys use **SMTC** (the volume-flyout media card). souvlaki binds it to the main window
   handle — see the validation checklist below.
 
+### Portable ZIP (Limusic PEQ)
+
+`scripts/build-portable.ps1` runs the steps above end to end and produces
+`dist\Limusic-PEQ-win-x64-portable.zip` with its `.sha256`. Run it from the repo root in an
+ordinary PowerShell window, with the tools from step 1 and 7-Zip installed:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-portable.ps1
+```
+
+What differs from the installer build:
+
+- **Pinned inputs** live in `build/portable-inputs.json`: the Tauri CLI version, the libmpv archive
+  URL with the SHA-256 of both the archive and the DLL, the upstream tag and commit, and the list
+  of Windows system DLLs the binaries may import. The script stops if a hash or an import differs.
+- **`--features portable`** swaps the updater plugin for an empty one and makes the update
+  commands refuse. `VITE_LIMUSIC_PORTABLE=1` hides update checks in the UI.
+- **`--config src-tauri/tauri.portable.conf.json`** sets the product name `Limusic PEQ` and the
+  identifier `com.limusic.peq.portable`, so data goes to `%APPDATA%\com.limusic.peq.portable` and
+  never mixes with an installed Limusic. Bundling is off (`--no-bundle`).
+- **`+crt-static`** links the C runtime into the exe, so it needs no Visual C++ Redistributable.
+- **`cargo --locked`** and `pnpm install --frozen-lockfile` build exactly the lockfiles.
+- The ZIP has entries in ordinal order with fixed timestamps. `BUILD-INFO.json` records the tool
+  versions and lockfile hashes, and `runtime-manifest.json` records every file's SHA-256 and the
+  imports of both binaries.
+- No Last.fm keys and no baked-in player-cipher table: those come from CI secrets and network
+  fetches that a local build does not have.
+
+On the PC that will run it, `verify-portable.ps1 -Zip <zip>` checks the checksum, files, Windows
+version and WebView2, launches the app once, and checks where it wrote. It needs no build tools.
+
+Cross-compiling from Linux needs `cargo-xwin`, because the `v8` crate has prebuilt libraries for
+MSVC only, not for `x86_64-pc-windows-gnu`. `cargo-xwin` downloads the MSVC CRT and Windows SDK
+from Microsoft (`aka.ms`, `download.visualstudio.microsoft.com`) on first use.
+
 ---
 
 ## macOS

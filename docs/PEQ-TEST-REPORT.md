@@ -1,0 +1,117 @@
+# Parametric EQ: test report
+
+**Date:** 2026-11-04
+**Source:** fork of Limusic `v1.4.0-rc.4` (commit `d1937ecc5ddee25fb84222141b7bc67d762dec3d`), branch `peq`
+**Where tests ran:** Linux x86_64 build container (Ubuntu), system libmpv 0.37 with FFmpeg 6.1,
+Rust stable, Node 22. **No test has run on Windows yet.** See "Not run yet" below.
+
+Result key: **Pass** (evidence below), **Partial** (some of the criterion is shown, the rest is
+listed as not run), **Not run**.
+
+## Summary against the specification's acceptance criteria
+
+| # | Criterion | Result | Evidence |
+|---|---|---|---|
+| 1 | Standard-user portability on clean Windows 11 | Not run | Needs a Windows PC. `verify-portable.ps1` automates the check. |
+| 2 | Existing Limusic behavior unchanged | Partial | EQ off is bit-identical (test 6). All existing app unit tests pass. Sign-in, search, streaming and media keys not exercised here. |
+| 3 | Import correctness | Pass | `peq::apo` tests: every field of a PK/LSC/HSC/ON/OFF/negative-preamp fixture matches; line-numbered errors for 15 bad lines |
+| 4 | DSP correctness, ±0.5 dB 20 Hz to 16 kHz at 44.1/48 kHz | Pass on Linux libmpv | Worst error 2.8e-7 dB for the HE400se preset, 9.4e-7 dB for a 12-band synthetic curve. Must be repeated with the shipped Windows DLL. |
+| 5 | Preamp and headroom | Pass | Full-scale tones stay under the computed peak. Headroom warning suggests, never applies. |
+| 6 | EQ off equals the original path | Pass | Output samples are bit-identical whether the EQ was never used or switched on and then off. Other effects keep their place (test 7). |
+| 7 | Coexistence with tempo, pitch, reverb, normalization | Pass | `eq_keeps_its_place_while_other_effects_change` |
+| 8 | Live changes, 30-minute session | Partial | Changes apply without restart (tested through the player API). The 30-minute listening test needs a person and a Windows PC. |
+| 9 | Persistence without the original file | Pass | `import_selects_and_keeps_an_untouched_copy`, `storage_round_trips_and_damage_falls_back_safely` |
+| 10 | Failure recovery | Pass | Rejected graph keeps the last working chain; damaged storage falls back to the last good copy with EQ off; invalid operations change nothing |
+| 11 | Portable completeness | Partial | Build script pins and checks every input. The ZIP has not been built or checked on Windows yet. |
+
+## Automated tests
+
+Commands and results from this run:
+
+| Command | Result |
+|---|---|
+| `cargo test -p player --lib peq` | 20 passed |
+| `cargo test -p limusic-app --lib peq` | 5 passed |
+| `cargo test -p limusic-app --lib` | 273 passed, 1 failed (see below), 6 ignored |
+| `cargo clippy -p limusic-app -p player --all-targets`, and `-p limusic-app --features portable` | no warnings in EQ code (the remaining warnings are all in upstream files) |
+| `cargo fmt --all -- --check` | clean |
+| `pnpm check` (ui) | 0 errors, 0 warnings |
+| `pnpm test` (ui) | 27/27 self-checks, including `peq.check.ts` |
+| `pnpm build` (ui), plain and with `VITE_LIMUSIC_PORTABLE=1` | built |
+| `cargo check -p limusic-app` with and without `--features portable` | both build |
+
+**Failure not caused by the EQ.** `listentogether::tests::dead_address_does_not_block_the_live_one`
+connects to the unroutable test address `198.51.100.1`. This container's network proxy answers
+that connection, so the test sees it succeed. The test does not touch EQ code. It should pass on a
+normal network.
+
+**Upstream flaky tests.** Three real-time tests in the `player` crate
+(`load_over_a_paused_track_unloads_it_first`,
+`automatic_crossfade_runs_both_effected_decks_in_real_time`,
+`reverb_playback_clock_survives_seeks_and_live_controls`) sometimes fail on a loaded machine. They
+fail the same way on unmodified `v1.4.0-rc.4` (1 failure in 4 runs here), so the EQ did not cause
+them.
+
+## Audio measurements
+
+All measurements render through real libmpv with `ao=pcm` writing 32-bit float WAV, with
+normalization off, tempo 1, pitch 0 and reverb off unless the test says otherwise. The response is
+measured with a DFT of a rendered impulse and compared with the RBJ Audio EQ Cookbook response
+computed in double precision (`peq::dsp::response_db`), on a dense log grid from 20 Hz to 16 kHz
+with extra points around each band.
+
+| Case | Rate | Worst error |
+|---|---|---|
+| HE400se preset (8 bands, preamp -9.3 dB) | 44.1 kHz | 2.8e-7 dB |
+| HE400se preset | 48 kHz | 1.9e-7 dB |
+| Synthetic 12 active bands plus OFF and 0 dB bands | 44.1 kHz | 9.4e-7 dB |
+| Synthetic 12 bands | 48 kHz | 3.5e-7 dB |
+
+- Left and right channels are identical in every case.
+- Single-band cases cover PK, LSC and HSC from 25 Hz to 10 kHz, with positive and negative gain
+  and Q from 0.4 to 5. Each is within 0.01 dB at both rates.
+- The ±0.5 dB target from the specification has a large margin. The remaining error is
+  floating-point noise.
+- Without `r=f64`, FFmpeg's default single precision drifted by up to 0.13 dB on the same preset.
+  That is why the graph requests double precision.
+- No near-Nyquist exclusion was needed. Bands at or above half the sample rate are refused at
+  apply time instead (the EQ is bypassed for that track and says so).
+
+### Headroom, HE400se preset
+
+Preamp -9.3 dB. The highest point of the combined curve is **-0.64 dB at 20 Hz**, so the preset
+cannot push a full-scale signal over 0 dBFS by itself and no preamp change is suggested. Full-scale
+sine tones at 20, 30, 105, 1900 and 10,000 Hz stayed at or under the predicted peak.
+
+Crossfades sum two decks, each processed by the EQ. That sum can exceed a single deck's peak. This
+was the behavior before the EQ too, and the EQ does not add a limiter.
+
+## Portable package checks
+
+| Check | Result |
+|---|---|
+| `--features portable` removes self-update | Pass: the updater plugin is an empty stub, `can_self_update` returns false, `check_beta_update` refuses, and the UI hides update checks |
+| Separate app id and data folder | Pass on Linux: a headless 25-second launch of the portable build wrote only to `…/com.limusic.peq.portable` and did not crash |
+| Normal (non-portable) build still compiles | Pass. It failed after the first portable change because the updater helper's return type did not fit both variants. Fixed. |
+| Updater stub accepts the `plugins.updater` config block | Fixed before any Windows run: the stub's config type is now `serde_json::Value` instead of `()` |
+| C runtime | The script links with `+crt-static`, so no Visual C++ Redistributable is needed. To be confirmed by the import check on Windows. |
+| libmpv-2.dll imports | Pass: every import is a Windows system DLL or an `api-ms-win-*` set (checked with `llvm-readobj` here; the build script checks again with `dumpbin`) |
+| libmpv-2.dll identity | SHA-256 `5c876d79…dbafa`, mpv `v0.41.0-744-g304426c39`, FFmpeg `N-124930-g2576e0943` |
+| ZIP determinism | Not run. Sorted entries and fixed timestamps are in the script. Building twice and comparing hashes is still to do. |
+| `build-portable.ps1`, `verify-portable.ps1` | Not run. Written and reviewed by hand. No PowerShell was available to run them here. |
+
+**Cross-compiled preview: not built.** The MSVC target needs Microsoft's C runtime and Windows SDK,
+which `cargo-xwin` downloads from `aka.ms`. This environment's network policy blocks that host. The
+MinGW target fails because the `v8` crate has no prebuilt library for it.
+
+## Not run yet (needs a Windows PC)
+
+1. `scripts\build-portable.ps1` on the build PC, then `verify-portable.ps1 -Zip` on a clean
+   standard-user Windows 11 profile and on the target PC.
+2. `cargo test --locked -p player peq` on Windows, against the shipped `libmpv-2.dll`, to repeat
+   the response measurements with that exact FFmpeg build.
+3. The deployment matrix from the plan: read-only app folder, paths with spaces and Unicode,
+   WebView2 missing, 44.1/48 kHz mixed queue with crossfade, sleep/resume, output device change.
+4. The 30-minute listening session with live edits, seeks and at least 10 transitions.
+5. UI review at 900×620 and 1200×800, light and dark, 100% and 150% scaling, keyboard-only editing.
+6. Sign-in, search, playlists, streaming, local files and media keys in the portable build.
