@@ -34,6 +34,7 @@ mod nativevideo;
 mod nativevideo;
 mod notify;
 mod orchestrator;
+mod peq;
 mod potoken;
 mod romanize;
 mod session;
@@ -1147,6 +1148,10 @@ pub fn run() {
                 lastfm,
             ));
             app.manage(app_state.clone());
+            // The parametric EQ's preset library. Applied below, before the queue is restored, so
+            // the first note out already goes through it.
+            let peq = Arc::new(peq::Peq::new(db.clone()));
+            app.manage(peq.clone());
 
             app_state.set_auto_pause_enabled(
                 app_state.db.get_setting("auto_pause_other_audio").as_deref() == Some("true"),
@@ -1242,7 +1247,9 @@ pub fn run() {
             // Restore the last session's queue, then optionally start playback.
             {
                 let st = app_state.clone();
+                let handle = handle.clone();
                 tauri::async_runtime::spawn(async move {
+                    peq.restore(&handle).await;
                     st.restore_queue().await;
                     st.play_on_start().await;
                 });
@@ -1440,6 +1447,9 @@ pub fn run() {
             commands::set_volume,
             commands::set_playback_params,
             commands::set_karaoke,
+            commands::get_peq_state,
+            commands::preview_peq_import,
+            commands::commit_peq_change,
             commands::get_queue,
             commands::get_playback,
             commands::video_stream,
@@ -1767,6 +1777,8 @@ fn spawn_event_pump(
                         let _ = app.emit("duration", serde_json::json!({ "duration": d }));
                     }
                     state.on_duration(d).await;
+                    // A new file is open: its sample rate is known now.
+                    app.state::<Arc<peq::Peq>>().on_track(&app).await;
                 }
                 PlayerEvent::Playing(playing) => {
                     let remote = state.showing_remote();
@@ -1786,6 +1798,10 @@ fn spawn_event_pump(
                     state.media_set_playing(playing);
                     // Playing here ends showing another linked device; pausing may start it.
                     state.link_remote_refresh().await;
+                    if playing {
+                        // Audio is flowing: the moment a pending EQ can be confirmed as heard.
+                        app.state::<Arc<peq::Peq>>().on_track(&app).await;
+                    }
                     // Keep the tray's toggle label honest — this arm is the same chokepoint
                     // MPRIS uses, so tray state can't drift from media-key state.
                     tray::set_playing(&app, playing);

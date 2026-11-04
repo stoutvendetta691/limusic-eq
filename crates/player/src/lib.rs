@@ -956,6 +956,15 @@ impl Player {
         self.decks.af.lock().unwrap().peq.as_deref().map(str::to_owned)
     }
 
+    /// Whether the heard deck is actually running audio through a chain that holds the EQ. A
+    /// successful [`Self::set_peq`] on a deck with nothing loaded only proves the graph can be
+    /// built (a probe instance built it); this is the evidence that it is being heard.
+    pub fn peq_confirmed(&self) -> bool {
+        let mpv = self.decks.active_mpv();
+        mpv.get_property::<MpvNode>("audio-out-params").is_ok()
+            && mpv.get_property::<String>("af").is_ok_and(|af| af.contains("@peq"))
+    }
+
     /// Sample rate of what the heard deck is decoding, once a file is open.
     pub fn sample_rate(&self) -> Option<f64> {
         self.decks

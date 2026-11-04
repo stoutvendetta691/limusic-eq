@@ -9,7 +9,7 @@ use innertube::{
     PlaylistContinuation, PlaylistPage, PlaylistSort, PlaylistSuggestions, Provenance, Rating,
     SearchResults, SearchSuggestions, SongItem, VoteState,
 };
-use tauri::{Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::blocked::BlockedArtist;
 use crate::state::{
@@ -226,6 +226,56 @@ pub async fn set_volume(state: St<'_>, volume: i64) -> Result<(), String> {
 #[tauri::command]
 pub async fn playback_clock(state: St<'_>) -> Result<Option<serde_json::Value>, String> {
     Ok(state.playback_clock())
+}
+
+/// The parametric EQ's presets and engine status, for a window that just opened.
+#[tauri::command]
+pub async fn get_peq_state(
+    peq: State<'_, Arc<crate::peq::Peq>>,
+) -> Result<crate::peq::Snapshot, String> {
+    Ok(peq.state().await)
+}
+
+/// Ask for a preset file, read it (bounded), validate it and return a preview. Nothing is applied
+/// or stored until `commit_peq_change` gets the preview's token. `None` if the user cancelled.
+#[tauri::command]
+pub async fn preview_peq_import(
+    app: AppHandle,
+    peq: State<'_, Arc<crate::peq::Peq>>,
+) -> Result<Option<crate::peq::Preview>, String> {
+    use std::io::Read;
+    use tauri_plugin_dialog::DialogExt;
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .add_filter("Equalizer preset", &["txt"])
+            .blocking_pick_file()
+            .and_then(|f| f.into_path().ok())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(path) = picked else { return Ok(None) };
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "preset".into());
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .and_then(|f| f.take(player::peq::MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("{file_name} could not be read: {e}"))?;
+    Ok(Some(peq.preview(file_name, &bytes).await))
+}
+
+/// One EQ change (see `peq::Op`), applied and saved together, against the revision the window
+/// last saw.
+#[tauri::command]
+pub async fn commit_peq_change(
+    app: AppHandle,
+    peq: State<'_, Arc<crate::peq::Peq>>,
+    op: crate::peq::Op,
+    expected_revision: u64,
+) -> Result<crate::peq::Snapshot, String> {
+    peq.commit(&app, op, expected_revision).await
 }
 
 /// Session-only tempo (0.5–2.0), pitch (−12..=12 semitones), and reverb controls.

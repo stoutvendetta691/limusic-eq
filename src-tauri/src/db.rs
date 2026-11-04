@@ -490,6 +490,31 @@ impl Db {
             .unwrap_or_default()
     }
 
+    /// [`Self::get_setting`] that tells a missing row (`Ok(None)`) from a database error.
+    pub fn try_get_setting(&self, key: &str) -> rusqlite::Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        let conn = self.0.lock().unwrap();
+        conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()
+    }
+
+    /// Write several settings rows in one transaction, all or none, and report failure instead of
+    /// swallowing it like [`Self::set_setting`]. `None` deletes the row.
+    pub fn try_set_settings(&self, rows: &[(&str, Option<&str>)]) -> rusqlite::Result<()> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (key, value) in rows {
+            match value {
+                Some(value) => tx.execute(
+                    "INSERT INTO settings(key, value) VALUES(?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [key, value],
+                )?,
+                None => tx.execute("DELETE FROM settings WHERE key = ?1", [key])?,
+            };
+        }
+        tx.commit()
+    }
+
     pub fn delete_setting(&self, key: &str) {
         let conn = self.0.lock().unwrap();
         let _ = conn.execute("DELETE FROM settings WHERE key = ?1", [key]);
