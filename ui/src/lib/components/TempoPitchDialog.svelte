@@ -26,7 +26,7 @@
 	import * as Dialog from '$lib/components/ui/dialog';
 	import type { Reverb } from '$lib/api';
 	import { inRoom } from '$lib/lt.svelte';
-	import { playback, setTempoPitch } from '$lib/player.svelte';
+	import { playback, setTempoPitch, ui } from '$lib/player.svelte';
 	import { t } from '$lib/i18n.svelte';
 	import {
 		BUILTIN_PRESETS,
@@ -545,7 +545,22 @@
 				<HugeiconsIcon icon={ArrowTurnBackwardIcon} class="h-4 w-4" />
 				{t('dialogs.tempo_pitch.reset_all')}
 			</Button>
-			<Button size="sm" onclick={() => (open = false)}>{t('common.done')}</Button>
+			<div class="flex items-center gap-2">
+				<!-- The EQ is a device setting, not a session effect, so it lives in Settings; this
+				     only points there. "Reset all" above leaves it alone. -->
+				<Button
+					variant="ghost"
+					size="sm"
+					onclick={() => {
+						open = false;
+						ui.settingsFocus = 'peq';
+						ui.settingsOpen = true;
+					}}
+				>
+					{t('settings.peq.open')}
+				</Button>
+				<Button size="sm" onclick={() => (open = false)}>{t('common.done')}</Button>
+			</div>
 		</div>
 	</Dialog.Content>
 </Dialog.Root>

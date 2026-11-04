@@ -1,6 +1,7 @@
 // The UI's only door to Rust. context/11 UI contract — commands in, events out. The UI never
 // touches YouTube; everything here is a Tauri command or event payload.
 import { invoke } from '@tauri-apps/api/core';
+import type { PeqOp, PeqPreview, PeqSnapshot } from './peq';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { t } from './i18n.svelte';
 
@@ -514,6 +515,13 @@ export const setPlaybackParams = (speed: number, semitones: number, reverb: Reve
 	invoke<void>('set_playback_params', { speed, semitones, reverb });
 export const onPlaybackParams = (cb: (p: { speed: number; semitones: number; reverb: Reverb }) => void) =>
 	listen<{ speed: number; semitones: number; reverb: Reverb }>('playback-params', (e) => cb(e.payload));
+export const getPeqState = () => invoke<PeqSnapshot>('get_peq_state');
+/** Opens the file picker. `null` when the user cancelled. Applies nothing. */
+export const previewPeqImport = () => invoke<PeqPreview | null>('preview_peq_import');
+export const commitPeqChange = (op: PeqOp, expectedRevision: number) =>
+	invoke<PeqSnapshot>('commit_peq_change', { op, expectedRevision });
+export const onPeqState = (cb: (s: PeqSnapshot) => void) =>
+	listen<PeqSnapshot>('peq-state', (e) => cb(e.payload));
 export const getQueue = () => invoke<QueueState>('get_queue');
 /** A `limusicvideo://` URL for the track's music video, or null when there isn't one. `maxHeight`
  *  caps the picture at what the box on screen can actually show. The bytes are proxied through

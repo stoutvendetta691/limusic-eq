@@ -30,6 +30,7 @@
 	import { Button } from '$lib/components/ui/button';
 	import { Input } from '$lib/components/ui/input';
 	import { Switch } from '$lib/components/ui/switch';
+	import ParametricEqSettings from './ParametricEqSettings.svelte';
 	import { Slider } from '$lib/components/ui/slider';
 	import { Alert, AlertDescription } from '$lib/components/ui/alert';
 	import * as Dialog from '$lib/components/ui/dialog';
@@ -1088,6 +1089,12 @@
 									control: shuffleWholeSwitch,
 									tall: true
 								})}
+							</div>
+						</section>
+						<section class={GROUP}>
+							<h3 class={LABEL}>{t('settings.sections.equalizer')}</h3>
+							<div data-settings-card class={CARD}>
+								<ParametricEqSettings />
 							</div>
 						</section>
 						<section class={GROUP}>
