@@ -24,7 +24,10 @@
 [CmdletBinding()]
 param(
     # Skip the slow compile and re-stage from an existing target\release build.
-    [switch]$StageOnly
+    [switch]$StageOnly,
+    # Build even if Node, pnpm, MSVC or the Windows SDK differ from the pins in
+    # build\portable-inputs.json. The differences are recorded in BUILD-INFO.json.
+    [switch]$AllowToolDrift
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -50,24 +53,42 @@ if (-not $vs) { Fail 'Visual Studio is installed without the MSVC x64 tools ("De
 $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
 if (-not $sevenZip) { $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe' }
 if (-not (Test-Path $sevenZip)) { Fail '7-Zip is required to unpack the libmpv archive.' }
-# Use the MSVC toolchain for this build only, without changing the machine's rustup default.
-$env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
-& rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal | Out-Null
-$toolVersions = [ordered]@{
-    rustc = (& rustc --version)
-    cargo = (& cargo --version)
-    node  = (& node --version)
-    pnpm  = (& pnpm --version)
-    msvc  = (& $vswhere -latest -products * -property catalog_productDisplayVersion)
-    tauriCli = $Inputs.tauriCli
-}
-$toolVersions.GetEnumerator() | ForEach-Object { Write-Host ("  {0,-9} {1}" -f $_.Key, $_.Value) }
+# The pinned Rust, for this build only, without changing the machine's rustup default.
+$rustToolchain = "$($Inputs.tools.rust)-x86_64-pc-windows-msvc"
+& rustup toolchain install $rustToolchain --profile minimal | Out-Null
+if ($LASTEXITCODE) { Fail "Could not install Rust $rustToolchain." }
+$env:RUSTUP_TOOLCHAIN = $rustToolchain
 
-# Developer shell for dumpbin/lib.
+# Developer shell for dumpbin/lib, and for the MSVC and SDK versions it selects.
 Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
 $here = Get-Location
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
 Set-Location $here
+
+$toolVersions = [ordered]@{
+    rust       = ((& rustc --version) -split ' ')[1]
+    node       = (& node --version).TrimStart('v')
+    pnpm       = (& pnpm --version)
+    msvc       = $env:VCToolsVersion
+    windowsSdk = "$env:WindowsSDKVersion".TrimEnd('\')
+    visualStudio = (& $vswhere -latest -products * -property catalog_productDisplayVersion)
+    tauriCli   = $Inputs.tauriCli
+}
+$toolVersions.GetEnumerator() | ForEach-Object { Write-Host ("  {0,-12} {1}" -f $_.Key, $_.Value) }
+
+# Each pinned tool must match. MSVC and the SDK start unpinned (null): the first good build prints
+# them, and writing them into portable-inputs.json pins them from then on.
+$toolDrift = @()
+foreach ($name in 'rust', 'node', 'pnpm', 'msvc', 'windowsSdk') {
+    $want = $Inputs.tools.$name
+    if ($null -eq $want) { Write-Host "  $name is not pinned yet; record $($toolVersions[$name]) in build\portable-inputs.json"; continue }
+    if ($toolVersions[$name] -ne $want) { $toolDrift += "$name $($toolVersions[$name]) (pinned $want)" }
+}
+if ($toolDrift -and -not $AllowToolDrift) {
+    Fail ("Tool versions differ from build\portable-inputs.json: $($toolDrift -join '; '). " +
+        'Install the pinned versions (see docs\BUILD-PLATFORMS.md), or pass -AllowToolDrift to build anyway and record the difference.')
+}
+foreach ($d in $toolDrift) { Write-Host "  WARNING: $d" -ForegroundColor Yellow }
 
 # Every DLL the shipped binaries import must be part of Windows itself. Same list as upstream's
 # windows-release.yml, plus the ones a Tauri/WebView2 exe imports.
@@ -110,11 +131,33 @@ if (-not (Test-Path (Join-Path $MpvDir 'mpv.lib'))) {
 }
 Copy-Item $dll (Join-Path $Root 'src-tauri\libmpv-2.dll') -Force
 
-# --- 2. Build ------------------------------------------------------------------------------------
+# --- 2. Build inputs that are not in the lockfiles ----------------------------------------------
+# The player-cipher table baked into the exe, as upstream's release workflow does, but from a
+# pinned commit with a pinned hash instead of whatever the registry holds today. The app still
+# refreshes it at run time.
+$cipherFile = Join-Path $Root 'src-tauri\cipher_configs.json'
+$cipherOriginal = Join-Path $MpvDir 'cipher_configs.source.json'
+Copy-Item -LiteralPath $cipherFile $cipherOriginal -Force
+$cipherSnapshot = Join-Path $MpvDir 'cipher_configs.json'
+Step "Player-cipher snapshot: $($Inputs.cipherRegistry.url)"
+if (-not (Test-Path $cipherSnapshot) -or (Sha256 $cipherSnapshot) -ne $Inputs.cipherRegistry.sha256) {
+    & curl.exe -fsSL -o $cipherSnapshot $Inputs.cipherRegistry.url
+    if ($LASTEXITCODE) { Fail 'Downloading the player-cipher snapshot failed.' }
+}
+if ((Sha256 $cipherSnapshot) -ne $Inputs.cipherRegistry.sha256) { Fail 'The player-cipher snapshot does not match its pinned SHA-256.' }
+$cipherPlayers = @((Get-Content -LiteralPath $cipherSnapshot -Raw | ConvertFrom-Json).players.PSObject.Properties).Count
+if ($cipherPlayers -lt 1) { Fail 'The player-cipher snapshot has no players.' }
+
+# Last.fm keys are optional and never recorded: only whether the builder supplied them.
+$lastFmKeys = Test-Path -LiteralPath (Join-Path $Root 'src-tauri\lastfm.keys')
+Write-Host ("  Last.fm keys: " + $(if ($lastFmKeys) { 'src-tauri\lastfm.keys found, scrobbling will work' } else { 'none (src-tauri\lastfm.keys absent), scrobbling will say it is not configured' }))
+
+# --- 3. Build ------------------------------------------------------------------------------------
 # Cargo names the exe after the package; some Tauri CLI versions rename it to productName.
-$exe = @('limusic-app.exe', 'Limusic PEQ.exe') | ForEach-Object { Join-Path $Root "target\release\$_" } |
-    Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+$exeNames = @('limusic-app.exe', 'Limusic PEQ.exe') | ForEach-Object { Join-Path $Root "target\release\$_" }
 if (-not $StageOnly) {
+    # A fresh build must not stage an older exe left over from another build.
+    $exeNames | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { Remove-Item -LiteralPath $_ }
     Step 'Building the UI (portable flavor)'
     Push-Location (Join-Path $Root 'ui')
     & pnpm install --frozen-lockfile
@@ -129,15 +172,24 @@ if (-not $StageOnly) {
     # Redistributable (vcruntime140.dll), which a locked-down PC may not have and cannot install.
     $env:RUSTFLAGS = "-L native=$MpvDir -C target-feature=+crt-static"
     Push-Location (Join-Path $Root 'src-tauri')
-    & npx --yes "@tauri-apps/cli@$($Inputs.tauriCli)" build --no-bundle --features portable `
-        --config tauri.portable.conf.json -- --locked
-    if ($LASTEXITCODE) { Fail 'tauri build failed.' }
-    Pop-Location
+    Copy-Item -LiteralPath $cipherSnapshot $cipherFile -Force
+    try {
+        & npx --yes "@tauri-apps/cli@$($Inputs.tauriCli)" build --no-bundle --features portable `
+            --config tauri.portable.conf.json -- --locked
+        $tauriExit = $LASTEXITCODE
+    } finally {
+        # Leave the tracked file byte for byte as it was in the source.
+        Copy-Item -LiteralPath $cipherOriginal $cipherFile -Force
+        Pop-Location
+    }
+    if ($tauriExit) { Fail 'tauri build failed.' }
 }
+# Looked up after the build, so a fresh build finds the exe it just made.
+$exe = $exeNames | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if (-not $exe) { Fail 'No limusic-app.exe in target\release.' }
 $exeImports = Assert-Imports $exe @('libmpv-2.dll')
 
-# --- 3. Stage ------------------------------------------------------------------------------------
+# --- 4. Stage ------------------------------------------------------------------------------------
 Step 'Staging dist\Limusic-PEQ'
 $Dist = Join-Path $Root 'dist'
 $Stage = Join-Path $Dist 'Limusic-PEQ'
@@ -170,6 +222,12 @@ $buildInfo = [ordered]@{
     sourceCommit   = if ($gitCommit) { $gitCommit } else { 'not a git checkout' }
     libmpv         = $Inputs.libmpv
     tools          = $toolVersions
+    toolDrift      = @($toolDrift)
+    cipherRegistry = [ordered]@{ url = $Inputs.cipherRegistry.url; sha256 = $Inputs.cipherRegistry.sha256; players = $cipherPlayers }
+    lastFmKeys     = $lastFmKeys
+    # -StageOnly re-staged an earlier build; the inputs above are then what this run checked,
+    # not necessarily what that exe was compiled from.
+    stageOnly      = [bool]$StageOnly
     cargoLockSha256 = Sha256 (Join-Path $Root 'Cargo.lock')
     pnpmLockSha256 = Sha256 (Join-Path $Root 'ui\pnpm-lock.yaml')
     builtAtUtc     = (Get-Date).ToUniversalTime().ToString('s') + 'Z'
@@ -186,7 +244,7 @@ $files = Get-ChildItem -Recurse -File $Stage | Sort-Object FullName | ForEach-Ob
     note    = 'Every import is part of Windows except libmpv-2.dll, which ships alongside. WebView2 is the system Evergreen runtime.'
 } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 (Join-Path $Stage 'runtime-manifest.json')
 
-# --- 4. ZIP --------------------------------------------------------------------------------------
+# --- 5. ZIP --------------------------------------------------------------------------------------
 Step 'Writing the ZIP'
 $zip = Join-Path $Dist 'Limusic-PEQ-win-x64-portable.zip'
 if (Test-Path $zip) { Remove-Item $zip }

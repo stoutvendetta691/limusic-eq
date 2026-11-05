@@ -37,6 +37,25 @@ pub enum Error {
     Peq(String),
 }
 
+/// What the decks are left running after [`Player::set_peq`] refused a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeqFallback {
+    /// The chain from before the call, EQ included, is back on both decks.
+    Previous,
+    /// The old chain could not be put back, so the EQ was taken out and every other effect kept.
+    EqOff,
+    /// Neither could be installed on every deck. What mpv is running is not known.
+    Unknown,
+}
+
+/// A refused [`Player::set_peq`], with the state it actually left behind.
+#[derive(Debug, thiserror::Error)]
+#[error("The equalizer couldn't be applied: {reason}")]
+pub struct PeqError {
+    pub reason: String,
+    pub left: PeqFallback,
+}
+
 /// Events pumped from mpv's event thread. context/14 §player surface.
 #[derive(Debug, Clone)]
 pub enum PlayerEvent {
@@ -182,6 +201,10 @@ const REVERB_PRESETS: [(&str, &[u8]); 6] = [
 /// The second deck is built on the first preload and never before, so nobody who leaves crossfade
 /// off pays for it. With the setting off, `b` stays empty and every path below is the single-mpv
 /// one it always was (the lookahead goes into mpv's own playlist, gaplessly).
+/// Tests only: decides which filter chains [`apply_filters`] pretends mpv refused.
+#[cfg(test)]
+type RefuseChain = Box<dyn Fn(&AudioFilters) -> bool + Send>;
+
 struct Decks {
     af: Mutex<AudioFilters>,
     /// Last committed tempo as f64 bits; the event pump must not wait on effect updates.
@@ -240,6 +263,9 @@ struct Decks {
     /// The native window mpv draws the picture into, 0 for none (the render API). See
     /// [`Player::set_video_window`].
     wid: AtomicI64,
+    /// Tests only: refuse any chain this returns true for, as if mpv had, to exercise rollback.
+    #[cfg(test)]
+    refuse: Mutex<Option<RefuseChain>>,
 }
 
 impl Decks {
@@ -453,6 +479,8 @@ impl Player {
             video_visible: AtomicBool::new(false),
             on_new_deck: OnceLock::new(),
             wid: AtomicI64::new(0),
+            #[cfg(test)]
+            refuse: Mutex::new(None),
         });
         spawn_deck_events(&a, 0, decks.clone())?;
         Ok(Player { decks, events: Some(rx) })
@@ -921,10 +949,13 @@ impl Player {
     }
 
     /// Install (or with `None`, remove) the parametric EQ on both decks, leaving every other
-    /// filter exactly as it was. All or nothing: if mpv refuses the new chain on either deck, both
-    /// go back to the last working one and the error says so. `Ok` means mpv accepted the graph
-    /// (a playing deck builds it on the spot; a cold one is checked on a probe instance first).
-    pub fn set_peq(&self, chain: Option<String>) -> Result<(), Error> {
+    /// filter exactly as it was. `Ok` means mpv accepted the graph (a playing deck builds it on
+    /// the spot; a cold one is checked on a probe instance first).
+    ///
+    /// If mpv refuses the new chain on either deck, both decks go back to the previous chain. If
+    /// that is refused too, the EQ is taken out and the other effects kept. The error says which
+    /// of those actually happened, and [`Self::peq`] reports the EQ that is installed.
+    pub fn set_peq(&self, chain: Option<String>) -> Result<(), PeqError> {
         let mut af = self.decks.af.lock().unwrap();
         let previous = af.clone();
         let wanted = AudioFilters { peq: chain.map(Arc::from), ..previous.clone() };
@@ -932,23 +963,35 @@ impl Player {
             return Ok(());
         }
         // Checked on its own first, so a refusal is blamed on the EQ and not on whichever other
-        // effect happens to share the chain.
+        // effect happens to share the chain. Nothing has been touched yet.
         if let Some(peq) = &wanted.peq {
-            validate_lavfi(peq).map_err(|e| Error::Peq(e.to_string()))?;
+            validate_lavfi(peq)
+                .map_err(|e| PeqError { reason: e.to_string(), left: PeqFallback::Previous })?;
         }
-        for deck in 0..2 {
-            if let Err(e) = apply_filters(&self.decks, deck, &wanted) {
-                for rollback in 0..2 {
-                    let _ = apply_filters(&self.decks, rollback, &previous);
-                }
-                return Err(match e {
-                    Error::Mpv(e) => Error::Peq(e.to_string()),
-                    other => other,
-                });
-            }
+        let on_both = |filters: &AudioFilters| {
+            (0..2).try_for_each(|deck| apply_filters(&self.decks, deck, filters))
+        };
+        let Err(e) = on_both(&wanted) else {
+            *af = wanted;
+            return Ok(());
+        };
+        let reason = match e {
+            Error::Mpv(e) => e.to_string(),
+            Error::Peq(reason) => reason,
+            other => other.to_string(),
+        };
+        let had_eq = previous.peq.is_some();
+        if on_both(&previous).is_ok() {
+            return Err(PeqError { reason, left: PeqFallback::Previous });
         }
-        *af = wanted;
-        Ok(())
+        // Without an EQ before, "EQ off" is the chain that was just refused; no point retrying.
+        let eq_off = AudioFilters { peq: None, ..previous };
+        if had_eq && on_both(&eq_off).is_ok() {
+            *af = eq_off;
+            return Err(PeqError { reason, left: PeqFallback::EqOff });
+        }
+        tracing::error!(%reason, "EQ change refused and neither the old chain nor EQ off went back");
+        Err(PeqError { reason, left: PeqFallback::Unknown })
     }
 
     /// The EQ entry currently in the chain, if any.
@@ -998,6 +1041,10 @@ fn ensure_reverb_asset(decks: &Decks, preset: u8) -> Result<std::path::PathBuf, 
 
 fn apply_filters(decks: &Decks, deck: usize, af: &AudioFilters) -> Result<(), Error> {
     let Some(mpv) = decks.mpv(deck) else { return Ok(()) };
+    #[cfg(test)]
+    if decks.refuse.lock().unwrap().as_ref().is_some_and(|refuse| refuse(af)) {
+        return Err(Error::Peq("refused by the test".into()));
+    }
     let mut chain = af_chain(af.gain[deck], 0, 1.0);
     if af.reverb.enabled {
         if !chain.is_empty() {

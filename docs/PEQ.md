@@ -51,8 +51,9 @@ equalizer|lowshelf|highshelf@b<id>=f=<Hz>:t=q:w=<Q>:g=<dB>:r=f64, ...
 | `LSC` | `lowshelf t=q` | RBJ low shelf, `Fc` is the shelf's midpoint (half the gain) |
 | `HSC` | `highshelf t=q` | RBJ high shelf, `Fc` is the shelf's midpoint |
 
-The importer refuses anything whose conversion has not been verified: `LS`/`HS` without a Q,
-fixed-slope shelves (`LS 6dB`, `LSC 12dB`), `BW Oct` widths, pass/notch/all-pass/IIR filters, and
+The importer refuses anything whose conversion has not been verified: `LS`/`HS` in every form,
+with or without a Q (how APO defines these has not been checked against APO's code), fixed-slope
+shelves (`LS 6dB`, `LSC 12dB`), `BW Oct` widths, pass/notch/all-pass/IIR filters, and
 every command other than `Preamp:` and `Filter:`. It never guesses. A decimal comma gets a hint
 instead of being read as a point.
 

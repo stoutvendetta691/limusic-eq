@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use player::peq::{self, apo, dsp, Curve};
+use player::{PeqError, PeqFallback};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Mutex;
@@ -426,8 +427,13 @@ impl Peq {
                 inner.status = Self::status_for(&inner.doc, &chain, &state.player);
             }
             Err(e) => {
-                inner.status = Status::Error { reason: e.to_string() };
-                inner.detail = Some("The EQ is off until the preset is changed.".into());
+                // Nothing was installed before this, so a refusal leaves the EQ off.
+                inner.applied = state.player.peq();
+                inner.status = Status::Error { reason: e.reason.clone() };
+                inner.detail = Some(match e.left {
+                    PeqFallback::Unknown => UNKNOWN_STATE.into(),
+                    _ => "The EQ is off until the preset is changed.".into(),
+                });
             }
         }
         Self::emit(app, &Self::snapshot(&inner));
@@ -461,11 +467,10 @@ impl Peq {
         let bypass = rate_problem.as_ref().is_some_and(|(_, bands)| !bands.is_empty());
         let wanted = if bypass { None } else { chain.clone() };
         if let Err(e) = state.player.set_peq(wanted.clone()) {
-            inner.status = Status::Error { reason: e.to_string() };
-            inner.detail = Some(match &previous_chain {
-                Some(_) => "Nothing was changed; the previous EQ is still playing.".into(),
-                None => "Nothing was changed; the EQ is still off.".into(),
-            });
+            // The player says what it fell back to; report that, not what was hoped for.
+            inner.applied = state.player.peq();
+            inner.status = Status::Error { reason: e.reason.clone() };
+            inner.detail = Some(refused_detail(&e, previous_chain.is_some()));
             let snapshot = Self::snapshot(&inner);
             Self::emit(app, &snapshot);
             return Err(e.to_string());
@@ -475,9 +480,27 @@ impl Peq {
         if let Err(e) =
             self.db.try_set_settings(&[(KEY, Some(&json)), (KEY_PREVIOUS, Some(&previous_json))])
         {
-            // Unsaved means unapplied: put back what was playing.
-            let _ = state.player.set_peq(previous_chain);
-            return Err(format!("The EQ change could not be saved ({e}), so it was not applied."));
+            // Unsaved means unapplied: put back what was playing, or failing that turn the EQ
+            // off, so the sound always matches what is stored. Then say which of those happened.
+            let put_back = state.player.set_peq(previous_chain.clone());
+            if put_back.is_err() {
+                let _ = state.player.set_peq(None);
+            }
+            inner.applied = state.player.peq();
+            let now = if inner.applied == previous_chain {
+                "so it was not applied"
+            } else if inner.applied.is_none() {
+                "and the previous EQ could not be put back, so the EQ is off for now"
+            } else {
+                "and the player could not be returned to the saved EQ. Restart Limusic"
+            };
+            let message = format!("The EQ change could not be saved ({e}), {now}.");
+            if inner.applied != previous_chain {
+                inner.status = Status::Error { reason: message.clone() };
+                inner.detail = None;
+                Self::emit(app, &Self::snapshot(&inner));
+            }
+            return Err(message);
         }
         inner.doc = next;
         inner.applied = wanted;
@@ -548,11 +571,20 @@ impl Peq {
         let before = (inner.status.clone(), inner.bypassed);
         match bands {
             Some(bands) if !bands.is_empty() => {
-                if !inner.bypassed && state.player.set_peq(None).is_ok() {
+                let reason = nyquist_reason(&bands, rate);
+                if !inner.bypassed {
+                    if let Err(e) = state.player.set_peq(None) {
+                        // Could not take it out: the EQ is running without the band FFmpeg
+                        // cannot build, and the user has to know.
+                        inner.applied = state.player.peq();
+                        inner.status = Status::Error { reason: format!("{reason}. {e}") };
+                        inner.detail = Some(UNKNOWN_STATE.into());
+                        return Self::emit(app, &Self::snapshot(&inner));
+                    }
                     inner.applied = None;
                     inner.bypassed = true;
                 }
-                inner.status = Status::Error { reason: nyquist_reason(&bands, rate) };
+                inner.status = Status::Error { reason };
                 inner.detail = Some("The EQ is bypassed for this track only.".into());
             }
             _ => {
@@ -563,7 +595,9 @@ impl Peq {
                             inner.bypassed = false;
                         }
                         Err(e) => {
-                            inner.status = Status::Error { reason: e.to_string() };
+                            inner.applied = state.player.peq();
+                            inner.status = Status::Error { reason: e.reason.clone() };
+                            inner.detail = Some(refused_detail(&e, false));
                             return Self::emit(app, &Self::snapshot(&inner));
                         }
                     }
@@ -581,6 +615,23 @@ impl Peq {
             Self::emit(app, &Self::snapshot(&inner));
         }
     }
+}
+
+const UNKNOWN_STATE: &str =
+    "The player could not be returned to a known state. Turn the EQ off, or restart Limusic.";
+
+/// What a refused change left playing, in words, from the player's own account of it.
+fn refused_detail(e: &PeqError, had_eq: bool) -> String {
+    match (e.left, had_eq) {
+        (PeqFallback::Previous, true) => "Nothing was changed; the previous EQ is still playing.",
+        (PeqFallback::Previous, false) => "Nothing was changed; the EQ is still off.",
+        (PeqFallback::EqOff, _) => {
+            "Nothing was changed in your presets, but the previous EQ could not be put back, so \
+             the EQ is off for now. Other effects are unchanged."
+        }
+        (PeqFallback::Unknown, _) => UNKNOWN_STATE,
+    }
+    .into()
 }
 
 fn nyquist_reason(bands: &[usize], rate: f64) -> String {

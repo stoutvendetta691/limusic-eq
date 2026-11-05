@@ -10,8 +10,8 @@
 //! problem with its line number. Nothing in between is ever applied. Supported: one `Preamp:`;
 //! `Filter[ n]: ON|OFF` with `PK`/`PEQ`, `LSC` or `HSC` and `Fc`, `Gain`, `Q`; blank lines and
 //! `#` comments; LF or CRLF; an optional UTF-8 BOM. Everything else, including switched-off filters
-//! of unsupported types, is refused: `LS`/`HS` without a Q and fixed-slope shelves (their APO
-//! conversion is unverified), `BW Oct` widths, pass/notch/all-pass and `IIR` filters, and every
+//! of unsupported types, is refused: `LS`/`HS` in every form, with or without a Q, and
+//! fixed-slope shelves (their APO conversion is unverified), `BW Oct` widths, pass/notch/all-pass and `IIR` filters, and every
 //! routing or control command (`Channel:`, `Include:`, `If:`, `Eval:` and so on). Text is only
 //! read, never run.
 

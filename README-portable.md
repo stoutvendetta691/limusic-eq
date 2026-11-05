@@ -6,9 +6,9 @@ rights, and does not update itself. It is not made or supported by the Limusic a
 
 ## What you need
 
-- Windows 10 version 1809 or newer, or Windows 11, 64-bit.
-- The Microsoft Edge WebView2 Runtime (Evergreen). Windows 11 and most Windows 10 PCs already have
-  it. If Limusic shows no window, see "Troubleshooting".
+- Windows 11, 64-bit. This build has not been tested on Windows 10.
+- The Microsoft Edge WebView2 Runtime (Evergreen). Windows 11 includes it. If Limusic shows no
+  window, see "Troubleshooting".
 
 ## Check the download
 
@@ -85,9 +85,10 @@ Filter 3: OFF HSC Fc 10000 Hz Gain 2.0 dB Q 0.71
 - Use a point for decimals (`1.5`, not `1,5`).
 - Limits: frequency 1 to 100,000 Hz, gain -30 to +30 dB, Q 0.05 to 50, preamp -60 to +12 dB,
   up to 32 filters, file size up to 256 KB.
-- Not supported, and refused rather than guessed: `BW Oct` widths, `LS` and `HS` without a Q,
-  fixed-slope shelves such as `LS 6dB`, low-pass, high-pass, notch and other filter types, and
-  `Channel:`, `Include:` and other commands.
+- Not supported, and refused rather than guessed: `BW Oct` widths; `LS` and `HS` in any form,
+  with or without a Q; fixed-slope shelves such as `LSC 12dB`; low-pass, high-pass, notch and
+  other filter types; and `Channel:`, `Include:` and other commands. Do not rename `LS` to `LSC`
+  to get a file in: the two may not mean the same frequency.
 
 ### Example: oratory1990's HE400se preset
 
@@ -152,10 +153,13 @@ in the folders listed above.
 
 - The parametric EQ.
 - No self-update, and a separate app ID (`com.limusic.peq.portable`) and data folders.
-- Last.fm scrobbling only works if the build was made with Last.fm API keys. A build made with
-  `build-portable.ps1` has none.
-- The official release bundles a table of YouTube player settings. A build made with
-  `build-portable.ps1` leaves it out, and Limusic downloads the table when it first needs it.
+- Last.fm scrobbling works only if whoever built the ZIP supplied Last.fm API keys (a
+  `src-tauri\lastfm.keys` file, the same mechanism as upstream). Official releases get them from
+  the project's CI. `BUILD-INFO.json` says whether this build has them (`lastFmKeys`). Without
+  them, scrobbling says it is not configured.
+- Like the official release, the app carries a table of YouTube player settings and refreshes it
+  while running. Here it comes from a pinned snapshot of the same registry, recorded in
+  `BUILD-INFO.json` (`cipherRegistry`).
 
 ## Troubleshooting
 

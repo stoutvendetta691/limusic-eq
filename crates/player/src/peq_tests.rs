@@ -236,7 +236,56 @@ fn rejected_eq_keeps_the_last_working_chain() {
     let before = p.mpv().get_property::<String>("af").unwrap();
     let graph = "equalizer=f=1000:t=q:w=1:g=3:no_such_option=1";
     let bad = format!("@peq:lavfi=graph=%{}%{graph}", graph.len());
-    assert!(matches!(p.set_peq(Some(bad)), Err(Error::Peq(_))));
+    let err = p.set_peq(Some(bad)).unwrap_err();
+    assert_eq!(err.left, PeqFallback::Previous);
     assert_eq!(p.peq().as_deref(), Some(good.as_str()));
     assert_eq!(p.mpv().get_property::<String>("af").unwrap(), before);
+}
+
+/// A player with pitch shifted and the 12-band EQ on, plus a second, different EQ to try.
+fn player_with_effects(dir: &Path) -> (Player, String, String) {
+    let p = Player::new(dir.to_str().unwrap()).unwrap();
+    let first = dsp::filter_chain(&fixture("synthetic-12-bands.txt")).unwrap();
+    let second = dsp::filter_chain(&fixture("he400se-oratory1990-harman2018.txt")).unwrap();
+    p.set_pitch(2).unwrap();
+    p.set_peq(Some(first.clone())).unwrap();
+    (p, first, second)
+}
+
+fn refuse(p: &Player, when: impl Fn(&AudioFilters) -> bool + Send + 'static) {
+    *p.decks.refuse.lock().unwrap() = Some(Box::new(when));
+}
+
+#[test]
+fn a_change_mpv_refuses_puts_the_old_chain_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, first, second) = player_with_effects(dir.path());
+    let before = p.mpv().get_property::<String>("af").unwrap();
+    let refused = second.clone();
+    refuse(&p, move |af| af.peq.as_deref() == Some(refused.as_str()));
+    let err = p.set_peq(Some(second)).unwrap_err();
+    assert_eq!(err.left, PeqFallback::Previous, "{err}");
+    assert_eq!(p.peq().as_deref(), Some(first.as_str()));
+    assert_eq!(p.mpv().get_property::<String>("af").unwrap(), before);
+}
+
+#[test]
+fn when_the_old_chain_cannot_go_back_the_eq_comes_off_and_the_rest_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, _, second) = player_with_effects(dir.path());
+    refuse(&p, |af| af.peq.is_some());
+    let err = p.set_peq(Some(second)).unwrap_err();
+    assert_eq!(err.left, PeqFallback::EqOff, "{err}");
+    assert_eq!(p.peq(), None);
+    let af = p.mpv().get_property::<String>("af").unwrap();
+    assert!(!af.contains("@peq") && af.contains("rubberband"), "{af}");
+}
+
+#[test]
+fn when_nothing_can_be_installed_it_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, _, second) = player_with_effects(dir.path());
+    refuse(&p, |_| true);
+    let err = p.set_peq(Some(second)).unwrap_err();
+    assert_eq!(err.left, PeqFallback::Unknown, "{err}");
 }

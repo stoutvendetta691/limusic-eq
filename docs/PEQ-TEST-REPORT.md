@@ -1,9 +1,9 @@
 # Parametric EQ: test report
 
-**Date:** 2026-11-04
+**Date:** 2026-11-04, revised 2026-11-05 after the delivery review (see "Review fixes")
 **Source:** fork of Limusic `v1.4.0-rc.4` (commit `d1937ecc5ddee25fb84222141b7bc67d762dec3d`), branch `peq`
 **Where tests ran:** Linux x86_64 build container (Ubuntu), system libmpv 0.37 with FFmpeg 6.1,
-Rust stable, Node 22. **No test has run on Windows yet.** See "Not run yet" below.
+Rust 1.97.0, Node 22.23.4, pnpm 10.28.0. **No test has run on Windows yet.** See "Not run yet" below.
 
 Result key: **Pass** (evidence below), **Partial** (some of the criterion is shown, the rest is
 listed as not run), **Not run**.
@@ -21,8 +21,8 @@ listed as not run), **Not run**.
 | 7 | Coexistence with tempo, pitch, reverb, normalization | Pass | `eq_keeps_its_place_while_other_effects_change` |
 | 8 | Live changes, 30-minute session | Partial | Changes apply without restart (tested through the player API). The 30-minute listening test needs a person and a Windows PC. |
 | 9 | Persistence without the original file | Pass | `import_selects_and_keeps_an_untouched_copy`, `storage_round_trips_and_damage_falls_back_safely` |
-| 10 | Failure recovery | Pass | Rejected graph keeps the last working chain; damaged storage falls back to the last good copy with EQ off; invalid operations change nothing |
-| 11 | Portable completeness | Partial | Build script pins and checks every input. The ZIP has not been built or checked on Windows yet. |
+| 10 | Failure recovery | Pass, one path untested | Rejected graph keeps the last working chain. If the old chain cannot go back, the EQ comes off and other effects stay; if nothing can be installed, the error says the state is unknown (three tests with injected refusals). Damaged storage falls back to the last good copy with EQ off. Invalid operations change nothing. The database-write-failure path in the app is reviewed but has no automated test. |
+| 11 | Portable completeness | Partial | Build script pins libmpv, the cipher snapshot, Rust, Node, pnpm and the Tauri CLI, and checks imports. MSVC and SDK are recorded and pinned after the first Windows build. The ZIP has not been built or checked on Windows yet. |
 
 ## Automated tests
 
@@ -30,7 +30,7 @@ Commands and results from this run:
 
 | Command | Result |
 |---|---|
-| `cargo test -p player --lib peq` | 20 passed |
+| `cargo test -p player --lib peq` | 23 passed |
 | `cargo test -p limusic-app --lib peq` | 5 passed |
 | `cargo test -p limusic-app --lib` | 273 passed, 1 failed (see below), 6 ignored |
 | `cargo clippy -p limusic-app -p player --all-targets`, and `-p limusic-app --features portable` | no warnings in EQ code (the remaining warnings are all in upstream files) |
@@ -97,12 +97,29 @@ was the behavior before the EQ too, and the EQ does not add a limiter.
 | C runtime | The script links with `+crt-static`, so no Visual C++ Redistributable is needed. To be confirmed by the import check on Windows. |
 | libmpv-2.dll imports | Pass: every import is a Windows system DLL or an `api-ms-win-*` set (checked with `llvm-readobj` here; the build script checks again with `dumpbin`) |
 | libmpv-2.dll identity | SHA-256 `5c876d79…dbafa`, mpv `v0.41.0-744-g304426c39`, FFmpeg `N-124930-g2576e0943` |
+| Player-cipher snapshot | Pinned: faraday registry at commit `9355842f`, SHA-256 `f4a68ca0…4348`. The app's own parser reads it (1077 entries), checked here by building with it in place. |
+| Tool pins | Rust 1.97.0 (installed by the script), Node 22.23.4, pnpm 10.28.0, Tauri CLI 2.11.5. MSVC and Windows SDK: recorded, pinned after the first good build. |
+| Fresh build finds its exe | Fixed after review: the script looked for the exe before building, so a clean build always failed at staging. It now removes old exes, builds, then looks. |
 | ZIP determinism | Not run. Sorted entries and fixed timestamps are in the script. Building twice and comparing hashes is still to do. |
 | `build-portable.ps1`, `verify-portable.ps1` | Not run. Written and reviewed by hand. No PowerShell was available to run them here. |
 
 **Cross-compiled preview: not built.** The MSVC target needs Microsoft's C runtime and Windows SDK,
 which `cargo-xwin` downloads from `aka.ms`. This environment's network policy blocks that host. The
 MinGW target fails because the `v8` crate has no prebuilt library for it.
+
+## Review fixes (2026-11-05)
+
+An independent review of the delivery found no unrelated changes and raised these points:
+
+| Point | Change |
+|---|---|
+| P1: clean build cannot reach packaging | Fixed (see "Fresh build finds its exe") |
+| P2: rollback results ignored | `Player::set_peq` now returns the state it actually left (`Previous`, `EqOff` or `Unknown`). The app shows that state, and on a failed save it falls back to EQ off when the old chain will not go back. Tested in the player. |
+| Cipher snapshot dropped | Restored as a pinned, hash-checked snapshot |
+| Last.fm wording too broad | README now says keys are optional and `BUILD-INFO.json` records whether they were present |
+| Windows 10 claimed | Target is Windows 11 only; `verify-portable.ps1` warns on Windows 10 |
+| LS/HS and BW Oct not accepted | Agreed v1 contract (decided 2026-11-05): PK/PEQ/LSC/HSC with Q only; every other form is refused with its line number. Docs now match the parser exactly. APO's own definitions of the other forms could not be checked from the build environment. |
+| Tool versions not pinned | Rust, Node and pnpm pinned exactly; MSVC and SDK recorded, pinned after first build |
 
 ## Not run yet (needs a Windows PC)
 

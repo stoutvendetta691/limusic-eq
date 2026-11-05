@@ -1,6 +1,14 @@
 {
   "comment": "Pinned inputs for scripts/build-portable.ps1. Change a pin only together with its hash.",
   "tauriCli": "2.11.5",
+  "tools": {
+    "comment": "Exact versions. rust/node/pnpm are the ones the EQ was developed and tested with. msvc and windowsSdk are null until the first good Windows build prints them; copy them here to pin them.",
+    "rust": "1.97.0",
+    "node": "22.23.4",
+    "pnpm": "10.28.0",
+    "msvc": null,
+    "windowsSdk": null
+  },
   "upstream": {
     "repo": "https://github.com/SimoHypers/limusic",
     "tag": "v1.4.0-rc.4",
@@ -14,12 +22,44 @@
     "ffmpeg": "N-124930-g2576e0943",
     "source": "shinchiro/mpv-winbuild-cmake build of 2026-06-10, repackaged by upstream Limusic"
   },
+  "cipherRegistry": {
+    "url": "https://raw.githubusercontent.com/MetrolistGroup/faraday/9355842f22ba87312977c649d487985322ba360d/registry/player_configs.json",
+    "sha256": "f4a68ca0c64db7b3cbc851f70be4216217044049ed23ae2d8f4bcfc912904348",
+    "comment": "Same registry upstream's windows-release.yml bakes in, pinned to a commit (fetched 2026-11-05, 497 players)."
+  },
   "systemDlls": [
-    "advapi32.dll", "avicap32.dll", "avrt.dll", "bcrypt.dll", "bcryptprimitives.dll",
-    "cfgmgr32.dll", "comctl32.dll", "crypt32.dll", "d2d1.dll", "dwmapi.dll", "dwrite.dll",
-    "gdi32.dll", "imm32.dll", "iphlpapi.dll", "kernel32.dll", "normaliz.dll", "ntdll.dll",
-    "ole32.dll", "oleaut32.dll", "opengl32.dll", "propsys.dll", "secur32.dll", "setupapi.dll",
-    "shcore.dll", "shell32.dll", "shlwapi.dll", "user32.dll", "userenv.dll", "uxtheme.dll",
-    "version.dll", "winmm.dll", "wldap32.dll", "ws2_32.dll"
+    "advapi32.dll",
+    "avicap32.dll",
+    "avrt.dll",
+    "bcrypt.dll",
+    "bcryptprimitives.dll",
+    "cfgmgr32.dll",
+    "comctl32.dll",
+    "crypt32.dll",
+    "d2d1.dll",
+    "dwmapi.dll",
+    "dwrite.dll",
+    "gdi32.dll",
+    "imm32.dll",
+    "iphlpapi.dll",
+    "kernel32.dll",
+    "normaliz.dll",
+    "ntdll.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "opengl32.dll",
+    "propsys.dll",
+    "secur32.dll",
+    "setupapi.dll",
+    "shcore.dll",
+    "shell32.dll",
+    "shlwapi.dll",
+    "user32.dll",
+    "userenv.dll",
+    "uxtheme.dll",
+    "version.dll",
+    "winmm.dll",
+    "wldap32.dll",
+    "ws2_32.dll"
   ]
 }

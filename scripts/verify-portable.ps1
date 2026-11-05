@@ -15,7 +15,7 @@
   Checks, each reported as PASS, WARN or FAIL:
     1. The ZIP's SHA-256 matches the .sha256 file (with -Zip).
     2. Every file listed in runtime-manifest.json is present with the listed SHA-256.
-    3. Windows 10 1809 (build 17763) or newer, 64-bit.
+    3. Windows 11 x64, the qualified target. Windows 10 is reported as a warning: it is not tested.
     4. The WebView2 Evergreen runtime is installed (machine-wide or for this user).
     5. Whether the files still carry the "downloaded from the internet" mark (information only).
     6. Smart App Control and AppLocker state (information only; this script cannot tell whether
@@ -96,8 +96,9 @@ if (-not (Test-Path $manifestPath)) {
 # --- 3. Windows ----------------------------------------------------------------------------------
 $os = [Environment]::OSVersion.Version
 if (-not [Environment]::Is64BitOperatingSystem) { Report FAIL 'Windows' '64-bit Windows is required.' }
-elseif ($os.Major -lt 10 -or $os.Build -lt 17763) { Report FAIL 'Windows' "Build $($os.Build); Windows 10 1809 (17763) or newer is required." }
-else { Report PASS 'Windows' "$($os.ToString()) x64" }
+elseif ($os.Major -lt 10 -or $os.Build -lt 17763) { Report FAIL 'Windows' "Build $($os.Build) is too old for WebView2-based apps; this build targets Windows 11." }
+elseif ($os.Build -lt 22000) { Report WARN 'Windows' "$($os.ToString()) is Windows 10. This build targets Windows 11 and has not been tested on Windows 10." }
+else { Report PASS 'Windows' "$($os.ToString()) x64 (Windows 11)" }
 
 # --- 4. WebView2 ---------------------------------------------------------------------------------
 $wv = $null

@@ -142,9 +142,16 @@ powershell -ExecutionPolicy Bypass -File scripts\build-portable.ps1
 
 What differs from the installer build:
 
-- **Pinned inputs** live in `build/portable-inputs.json`: the Tauri CLI version, the libmpv archive
-  URL with the SHA-256 of both the archive and the DLL, the upstream tag and commit, and the list
-  of Windows system DLLs the binaries may import. The script stops if a hash or an import differs.
+- **Pinned inputs** live in `build/portable-inputs.json`: the Tauri CLI version; exact Rust, Node
+  and pnpm versions; the libmpv archive URL with the SHA-256 of both the archive and the DLL; the
+  player-cipher registry snapshot at a fixed commit with its SHA-256; the upstream tag and commit;
+  and the Windows system DLLs the binaries may import. The script stops if a hash, a tool version
+  or an import differs. MSVC and the Windows SDK start unpinned: the first good build prints their
+  versions, and writing them into the file pins them. `-AllowToolDrift` builds with other tool
+  versions and records the difference in `BUILD-INFO.json`.
+- The script installs the pinned Rust itself (`rustup toolchain install`, used for this build
+  only). Node and pnpm must be installed at the pinned versions, for example with
+  `corepack prepare pnpm@<version> --activate`.
 - **`--features portable`** swaps the updater plugin for an empty one and makes the update
   commands refuse. `VITE_LIMUSIC_PORTABLE=1` hides update checks in the UI.
 - **`--config src-tauri/tauri.portable.conf.json`** sets the product name `Limusic PEQ` and the
@@ -155,8 +162,10 @@ What differs from the installer build:
 - The ZIP has entries in ordinal order with fixed timestamps. `BUILD-INFO.json` records the tool
   versions and lockfile hashes, and `runtime-manifest.json` records every file's SHA-256 and the
   imports of both binaries.
-- No Last.fm keys and no baked-in player-cipher table: those come from CI secrets and network
-  fetches that a local build does not have.
+- The player-cipher table is the pinned snapshot, put in place for the build and then restored,
+  so the source tree stays unchanged.
+- Last.fm keys are optional: put `src-tauri\lastfm.keys` in place before building to include
+  them (see `src-tauri/build.rs`). `BUILD-INFO.json` records only whether they were present.
 
 On the PC that will run it, `verify-portable.ps1 -Zip <zip>` checks the checksum, files, Windows
 version and WebView2, launches the app once, and checks where it wrote. It needs no build tools.
