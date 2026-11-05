@@ -314,6 +314,9 @@ struct Inner {
     applied: Option<String>,
     /// The EQ is off for the current track only (a band it cannot play at this rate).
     bypassed: bool,
+    /// An install was refused or left the player unsure: keep the error up until a later
+    /// install is confirmed, instead of letting the next track's status replace it.
+    hold: bool,
     pending: HashMap<u64, Imported>,
     next_token: u64,
 }
@@ -381,6 +384,7 @@ impl Peq {
                 recovery,
                 applied: None,
                 bypassed: false,
+                hold: false,
                 pending: HashMap::new(),
                 next_token: 1,
             }),
@@ -405,10 +409,11 @@ impl Peq {
         let _ = app.emit("peq-state", snapshot);
     }
 
-    /// Status after the player accepted `chain`: Active only with audio running through it.
-    fn status_for(doc: &Doc, chain: &Option<String>, player: &player::Player) -> Status {
+    /// Status after the player accepted `chain`: Active only once every deck reports exactly
+    /// that EQ and audio is running through the heard one.
+    fn status_for(doc: &Doc, chain: &Option<String>, engine: &dyn Engine) -> Status {
         match (chain, doc.selected_preset()) {
-            (Some(_), Some(p)) if player.peq_confirmed() => {
+            (Some(c), Some(p)) if engine.peq_confirmed(c) => {
                 Status::Active { preset: p.name.clone() }
             }
             (Some(_), Some(p)) => Status::Pending { preset: p.name.clone() },
@@ -420,22 +425,7 @@ impl Peq {
     pub async fn restore(&self, app: &AppHandle) {
         let state = app.state::<Arc<AppState>>();
         let mut inner = self.inner.lock().await;
-        let chain = inner.doc.desired_chain();
-        match state.player.set_peq(chain.clone()) {
-            Ok(()) => {
-                inner.applied = chain.clone();
-                inner.status = Self::status_for(&inner.doc, &chain, &state.player);
-            }
-            Err(e) => {
-                // Nothing was installed before this, so a refusal leaves the EQ off.
-                inner.applied = state.player.peq();
-                inner.status = Status::Error { reason: e.reason.clone() };
-                inner.detail = Some(match e.left {
-                    PeqFallback::Unknown => UNKNOWN_STATE.into(),
-                    _ => "The EQ is off until the preset is changed.".into(),
-                });
-            }
-        }
+        restore_with(&mut inner, &state.player);
         Self::emit(app, &Self::snapshot(&inner));
     }
 
@@ -444,84 +434,14 @@ impl Peq {
     pub async fn commit(&self, app: &AppHandle, op: Op, expected: u64) -> Result<Snapshot, String> {
         let state = app.state::<Arc<AppState>>();
         let mut inner = self.inner.lock().await;
-        if inner.recovery.as_deref().is_some_and(|r| r.contains("newer version")) {
-            return Err(inner.recovery.clone().unwrap());
-        }
-        if expected != inner.doc.revision {
-            let snapshot = Self::snapshot(&inner);
-            Self::emit(app, &snapshot);
-            return Err("These EQ settings were changed elsewhere; showing the latest.".into());
-        }
-        let import_token = match &op {
-            Op::ImportAndSelect { token, .. } => Some(*token),
-            _ => None,
+        let save = |rows: &[(&str, Option<&str>)]| {
+            self.db.try_set_settings(rows).map_err(|e| e.to_string())
         };
-        let next = apply_op(&inner.doc, op, &inner.pending)?;
-        let chain = next.desired_chain();
-        let previous_chain = inner.applied.clone();
-        let rate_problem = chain.as_ref().and(state.player.sample_rate()).and_then(|rate| {
-            next.selected_preset().map(|p| (rate, p.working.bands_at_or_above_nyquist(rate)))
-        });
-        // A band the current track cannot play: store the change, but keep the EQ out of this
-        // track rather than letting FFmpeg drop that band without a word.
-        let bypass = rate_problem.as_ref().is_some_and(|(_, bands)| !bands.is_empty());
-        let wanted = if bypass { None } else { chain.clone() };
-        if let Err(e) = state.player.set_peq(wanted.clone()) {
-            // The player says what it fell back to; report that, not what was hoped for.
-            inner.applied = state.player.peq();
-            inner.status = Status::Error { reason: e.reason.clone() };
-            inner.detail = Some(refused_detail(&e, previous_chain.is_some()));
-            let snapshot = Self::snapshot(&inner);
-            Self::emit(app, &snapshot);
-            return Err(e.to_string());
+        let (result, changed) = commit_with(&mut inner, &state.player, &save, op, expected);
+        if changed {
+            Self::emit(app, &Self::snapshot(&inner));
         }
-        let json = serde_json::to_string(&next).map_err(|e| e.to_string())?;
-        let previous_json = serde_json::to_string(&inner.doc).map_err(|e| e.to_string())?;
-        if let Err(e) =
-            self.db.try_set_settings(&[(KEY, Some(&json)), (KEY_PREVIOUS, Some(&previous_json))])
-        {
-            // Unsaved means unapplied: put back what was playing, or failing that turn the EQ
-            // off, so the sound always matches what is stored. Then say which of those happened.
-            let put_back = state.player.set_peq(previous_chain.clone());
-            if put_back.is_err() {
-                let _ = state.player.set_peq(None);
-            }
-            inner.applied = state.player.peq();
-            let now = if inner.applied == previous_chain {
-                "so it was not applied"
-            } else if inner.applied.is_none() {
-                "and the previous EQ could not be put back, so the EQ is off for now"
-            } else {
-                "and the player could not be returned to the saved EQ. Restart Limusic"
-            };
-            let message = format!("The EQ change could not be saved ({e}), {now}.");
-            if inner.applied != previous_chain {
-                inner.status = Status::Error { reason: message.clone() };
-                inner.detail = None;
-                Self::emit(app, &Self::snapshot(&inner));
-            }
-            return Err(message);
-        }
-        inner.doc = next;
-        inner.applied = wanted;
-        inner.bypassed = bypass;
-        inner.recovery = None;
-        if let Some(token) = import_token {
-            inner.pending.remove(&token);
-        }
-        match rate_problem {
-            Some((rate, bands)) if bypass => {
-                inner.status = Status::Error { reason: nyquist_reason(&bands, rate) };
-                inner.detail = Some("Saved. The EQ is bypassed for this track only.".into());
-            }
-            _ => {
-                inner.status = Self::status_for(&inner.doc, &chain, &state.player);
-                inner.detail = None;
-            }
-        }
-        let snapshot = Self::snapshot(&inner);
-        Self::emit(app, &snapshot);
-        Ok(snapshot)
+        result
     }
 
     /// Read and validate a preset file without applying anything. `bytes` is at most
@@ -558,63 +478,246 @@ impl Peq {
     }
 
     /// A new file is playing (or the same one started over): check the EQ can run at its rate,
-    /// put it back if the previous track had to go without it, and confirm it is being heard.
+    /// put it back if it is not what the player holds, and confirm it is being heard.
     pub async fn on_track(&self, app: &AppHandle) {
         let state = app.state::<Arc<AppState>>();
         let mut inner = self.inner.lock().await;
-        let chain = inner.doc.desired_chain();
-        if chain.is_none() {
-            return;
-        }
-        let Some(rate) = state.player.sample_rate() else { return };
-        let bands = inner.doc.selected_preset().map(|p| p.working.bands_at_or_above_nyquist(rate));
-        let before = (inner.status.clone(), inner.bypassed);
-        match bands {
-            Some(bands) if !bands.is_empty() => {
-                let reason = nyquist_reason(&bands, rate);
-                if !inner.bypassed {
-                    if let Err(e) = state.player.set_peq(None) {
-                        // Could not take it out: the EQ is running without the band FFmpeg
-                        // cannot build, and the user has to know.
-                        inner.applied = state.player.peq();
-                        inner.status = Status::Error { reason: format!("{reason}. {e}") };
-                        inner.detail = Some(UNKNOWN_STATE.into());
-                        return Self::emit(app, &Self::snapshot(&inner));
-                    }
-                    inner.applied = None;
-                    inner.bypassed = true;
-                }
-                inner.status = Status::Error { reason };
-                inner.detail = Some("The EQ is bypassed for this track only.".into());
-            }
-            _ => {
-                if inner.bypassed {
-                    match state.player.set_peq(chain.clone()) {
-                        Ok(()) => {
-                            inner.applied = chain.clone();
-                            inner.bypassed = false;
-                        }
-                        Err(e) => {
-                            inner.applied = state.player.peq();
-                            inner.status = Status::Error { reason: e.reason.clone() };
-                            inner.detail = Some(refused_detail(&e, false));
-                            return Self::emit(app, &Self::snapshot(&inner));
-                        }
-                    }
-                }
-                // A refused change keeps its error up until the user does something about it.
-                let refused =
-                    inner.detail.as_deref().is_some_and(|d| d.starts_with("Nothing was changed"));
-                if !refused {
-                    inner.status = Self::status_for(&inner.doc, &chain, &state.player);
-                    inner.detail = None;
-                }
-            }
-        }
-        if (inner.status.clone(), inner.bypassed) != before {
+        if track_with(&mut inner, &state.player) {
             Self::emit(app, &Self::snapshot(&inner));
         }
     }
+}
+
+/// What [`Peq`] needs from the player. `player::Player` is the real one; tests script their own.
+pub trait Engine {
+    fn set_peq(&self, chain: Option<String>) -> Result<(), PeqError>;
+    fn peq(&self) -> Option<String>;
+    fn peq_known(&self) -> bool;
+    fn peq_confirmed(&self, expected: &str) -> bool;
+    fn sample_rate(&self) -> Option<f64>;
+}
+
+impl Engine for player::Player {
+    fn set_peq(&self, chain: Option<String>) -> Result<(), PeqError> {
+        player::Player::set_peq(self, chain)
+    }
+    fn peq(&self) -> Option<String> {
+        player::Player::peq(self)
+    }
+    fn peq_known(&self) -> bool {
+        player::Player::peq_known(self)
+    }
+    fn peq_confirmed(&self, expected: &str) -> bool {
+        player::Player::peq_confirmed(self, expected)
+    }
+    fn sample_rate(&self) -> Option<f64> {
+        player::Player::sample_rate(self)
+    }
+}
+
+/// Record a refused install: what the player says it holds now, and an error that stays up
+/// until an install is confirmed.
+fn refused(inner: &mut Inner, engine: &dyn Engine, reason: String, detail: String) {
+    inner.applied = engine.peq();
+    inner.status = Status::Error { reason };
+    inner.detail = Some(detail);
+    inner.hold = true;
+}
+
+fn restore_with(inner: &mut Inner, engine: &dyn Engine) {
+    let chain = inner.doc.desired_chain();
+    match engine.set_peq(chain.clone()) {
+        Ok(()) => {
+            inner.applied = chain.clone();
+            inner.status = Peq::status_for(&inner.doc, &chain, engine);
+        }
+        Err(e) => {
+            let detail = match e.left {
+                PeqFallback::Unknown => UNKNOWN_STATE.into(),
+                _ => "The EQ is off. It is tried again when the next track starts.".into(),
+            };
+            refused(inner, engine, e.reason, detail);
+        }
+    }
+}
+
+/// Writes settings rows in one transaction (`None` deletes a row).
+type SaveRows<'a> = dyn Fn(&[(&str, Option<&str>)]) -> Result<(), String> + 'a;
+
+/// The body of [`Peq::commit`]. Returns the result and whether the state shown changed.
+fn commit_with(
+    inner: &mut Inner,
+    engine: &dyn Engine,
+    save: &SaveRows<'_>,
+    op: Op,
+    expected: u64,
+) -> (Result<Snapshot, String>, bool) {
+    if inner.recovery.as_deref().is_some_and(|r| r.contains("newer version")) {
+        return (Err(inner.recovery.clone().unwrap()), false);
+    }
+    if expected != inner.doc.revision {
+        return (Err("These EQ settings were changed elsewhere; showing the latest.".into()), true);
+    }
+    let import_token = match &op {
+        Op::ImportAndSelect { token, .. } => Some(*token),
+        _ => None,
+    };
+    let next = match apply_op(&inner.doc, op, &inner.pending) {
+        Ok(next) => next,
+        Err(e) => return (Err(e), false),
+    };
+    let chain = next.desired_chain();
+    let previous_chain = inner.applied.clone();
+    let rate_problem = chain.as_ref().and(engine.sample_rate()).and_then(|rate| {
+        next.selected_preset().map(|p| (rate, p.working.bands_at_or_above_nyquist(rate)))
+    });
+    // A band the current track cannot play: store the change, but keep the EQ out of this
+    // track rather than letting FFmpeg drop that band without a word.
+    let bypass = rate_problem.as_ref().is_some_and(|(_, bands)| !bands.is_empty());
+    let wanted = if bypass { None } else { chain.clone() };
+    if let Err(e) = engine.set_peq(wanted.clone()) {
+        // The player says what it fell back to; report that, not what was hoped for.
+        let detail = refused_detail(&e, previous_chain.is_some());
+        let message = e.to_string();
+        refused(inner, engine, e.reason, detail);
+        return (Err(message), true);
+    }
+    let rows = serde_json::to_string(&next)
+        .and_then(|json| serde_json::to_string(&inner.doc).map(|previous| (json, previous)));
+    let saved = match &rows {
+        Ok((json, previous)) => save(&[(KEY, Some(json)), (KEY_PREVIOUS, Some(previous))]),
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = saved {
+        // Unsaved means unapplied. Say what is actually playing now, from the player's answers.
+        return match undo_unsaved(engine, &previous_chain) {
+            Undo::Restored => {
+                inner.applied = previous_chain;
+                (
+                    Err(format!("The EQ change could not be saved ({e}), so it was not applied.")),
+                    false,
+                )
+            }
+            undo => {
+                let now = match undo {
+                    Undo::EqOff => {
+                        "and the previous EQ could not be put back, so the EQ is off for now. \
+                         Other effects are unchanged"
+                    }
+                    Undo::StillPlaying => {
+                        "but it is still playing because the previous EQ could not be put back. \
+                         Turn the EQ off, or restart Limusic"
+                    }
+                    Undo::Unknown | Undo::Restored => {
+                        "and the player could not be returned to a known state. Turn the EQ off, \
+                         or restart Limusic"
+                    }
+                };
+                let message = format!("The EQ change could not be saved ({e}), {now}.");
+                refused(inner, engine, message.clone(), "Nothing was saved.".into());
+                (Err(message), true)
+            }
+        };
+    }
+    inner.doc = next;
+    inner.applied = wanted;
+    inner.bypassed = bypass;
+    inner.recovery = None;
+    inner.hold = false;
+    if let Some(token) = import_token {
+        inner.pending.remove(&token);
+    }
+    match rate_problem {
+        Some((rate, bands)) if bypass => {
+            inner.status = Status::Error { reason: nyquist_reason(&bands, rate) };
+            inner.detail = Some("Saved. The EQ is bypassed for this track only.".into());
+        }
+        _ => {
+            inner.status = Peq::status_for(&inner.doc, &chain, engine);
+            inner.detail = None;
+        }
+    }
+    (Ok(Peq::snapshot(inner)), true)
+}
+
+/// What taking back an applied but unsaved change achieved.
+#[derive(Debug, PartialEq)]
+enum Undo {
+    /// The chain from before the change is back.
+    Restored,
+    /// The EQ is off; other effects are kept.
+    EqOff,
+    /// Neither could be installed, and the decks went back to the unsaved change.
+    StillPlaying,
+    /// The player does not know what the decks hold.
+    Unknown,
+}
+
+fn undo_unsaved(engine: &dyn Engine, previous: &Option<String>) -> Undo {
+    let first = match engine.set_peq(previous.clone()) {
+        Ok(()) => return Undo::Restored,
+        Err(e) => e.left,
+    };
+    if first == PeqFallback::EqOff {
+        return Undo::EqOff;
+    }
+    // The old chain would not go back: settle for EQ off, if that was not what just failed.
+    if previous.is_some() || !engine.peq_known() {
+        match engine.set_peq(None) {
+            Ok(()) => return Undo::EqOff,
+            Err(e) if e.left == PeqFallback::EqOff => return Undo::EqOff,
+            Err(e) if e.left == PeqFallback::Previous => return Undo::StillPlaying,
+            Err(_) => return Undo::Unknown,
+        }
+    }
+    if first == PeqFallback::Previous {
+        Undo::StillPlaying
+    } else {
+        Undo::Unknown
+    }
+}
+
+/// The body of [`Peq::on_track`]. Returns whether the state shown changed.
+fn track_with(inner: &mut Inner, engine: &dyn Engine) -> bool {
+    let chain = inner.doc.desired_chain();
+    let before = (inner.status.clone(), inner.detail.clone(), inner.bypassed);
+    let bands = match (&chain, engine.sample_rate()) {
+        (None, _) => vec![],
+        (Some(_), None) => return false, // nothing open yet; the next event will say
+        (Some(_), Some(rate)) => inner
+            .doc
+            .selected_preset()
+            .map(|p| p.working.bands_at_or_above_nyquist(rate))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| (b, rate))
+            .collect(),
+    };
+    let bypass = !bands.is_empty();
+    let wanted = if bypass { None } else { chain.clone() };
+    // Install when the player holds something else, or cannot say what it holds. A known,
+    // matching chain is left alone, so a refused change keeps its message.
+    if !engine.peq_known() || inner.applied != wanted {
+        if let Err(e) = engine.set_peq(wanted.clone()) {
+            let detail = refused_detail(&e, inner.applied.is_some());
+            refused(inner, engine, e.reason, detail);
+            return (inner.status.clone(), inner.detail.clone(), inner.bypassed) != before;
+        }
+        // Confirmed installed: whatever error was held is resolved.
+        inner.applied = wanted;
+        inner.hold = false;
+    }
+    inner.bypassed = bypass;
+    if bypass {
+        let rate = bands[0].1;
+        let list: Vec<usize> = bands.iter().map(|(b, _)| *b).collect();
+        inner.status = Status::Error { reason: nyquist_reason(&list, rate) };
+        inner.detail = Some("The EQ is bypassed for this track only.".into());
+    } else if !inner.hold {
+        inner.status = Peq::status_for(&inner.doc, &chain, engine);
+        inner.detail = None;
+    }
+    (inner.status.clone(), inner.detail.clone(), inner.bypassed) != before
 }
 
 const UNKNOWN_STATE: &str =
@@ -784,5 +887,184 @@ mod tests {
         assert_eq!(doc, Doc::default());
         assert!(note.unwrap().contains("newer version"));
         assert_eq!(db.try_get_setting(KEY).unwrap().as_deref(), Some(newer));
+    }
+
+    /// A scripted player. Each `set_peq` takes the next scripted answer (Ok when the script is
+    /// empty) and changes its state the way `player::Player` documents for that answer.
+    #[derive(Default)]
+    struct FakeEngine {
+        script: std::cell::RefCell<std::collections::VecDeque<Option<PeqFallback>>>,
+        installed: std::cell::RefCell<Option<String>>,
+        unknown: std::cell::Cell<bool>,
+        heard: std::cell::Cell<bool>,
+        calls: std::cell::RefCell<Vec<Option<String>>>,
+    }
+
+    impl FakeEngine {
+        fn then(&self, answers: &[Option<PeqFallback>]) {
+            self.script.borrow_mut().extend(answers.iter().copied());
+        }
+    }
+
+    impl Engine for FakeEngine {
+        fn set_peq(&self, chain: Option<String>) -> Result<(), PeqError> {
+            self.calls.borrow_mut().push(chain.clone());
+            match self.script.borrow_mut().pop_front().flatten() {
+                None => {
+                    *self.installed.borrow_mut() = chain;
+                    self.unknown.set(false);
+                    Ok(())
+                }
+                Some(left) => {
+                    match left {
+                        PeqFallback::Previous => self.unknown.set(false),
+                        PeqFallback::EqOff => {
+                            *self.installed.borrow_mut() = None;
+                            self.unknown.set(false);
+                        }
+                        PeqFallback::Unknown => self.unknown.set(true),
+                    }
+                    Err(PeqError { reason: "refused".into(), left })
+                }
+            }
+        }
+        fn peq(&self) -> Option<String> {
+            self.installed.borrow().clone()
+        }
+        fn peq_known(&self) -> bool {
+            !self.unknown.get()
+        }
+        fn peq_confirmed(&self, expected: &str) -> bool {
+            self.heard.get()
+                && !self.unknown.get()
+                && self.installed.borrow().as_deref() == Some(expected)
+        }
+        fn sample_rate(&self) -> Option<f64> {
+            Some(48_000.0)
+        }
+    }
+
+    const OK: Option<PeqFallback> = None;
+    const PREVIOUS: Option<PeqFallback> = Some(PeqFallback::Previous);
+    const EQ_OFF: Option<PeqFallback> = Some(PeqFallback::EqOff);
+    const UNKNOWN: Option<PeqFallback> = Some(PeqFallback::Unknown);
+
+    /// An app with the imported preset switched on, installed and heard.
+    fn running() -> (Inner, FakeEngine, String) {
+        let doc =
+            apply_op(&with_import(), Op::SetEnabled { enabled: true }, &HashMap::new()).unwrap();
+        let chain = doc.desired_chain().unwrap();
+        let engine = FakeEngine::default();
+        engine.heard.set(true);
+        let mut inner = Inner {
+            doc,
+            status: Status::Off,
+            detail: None,
+            recovery: None,
+            applied: None,
+            bypassed: false,
+            hold: false,
+            pending: HashMap::new(),
+            next_token: 1,
+        };
+        restore_with(&mut inner, &engine);
+        assert!(matches!(inner.status, Status::Active { .. }), "{:?}", inner.status);
+        (inner, engine, chain)
+    }
+
+    fn edit(inner: &mut Inner, engine: &FakeEngine, saves: bool) -> Result<Snapshot, String> {
+        let save = |_: &[(&str, Option<&str>)]| {
+            if saves {
+                Ok(())
+            } else {
+                Err("disk full".to_string())
+            }
+        };
+        let op = Op::EditCurve { id: 1, curve: curve(5.0) };
+        let revision = inner.doc.revision;
+        commit_with(inner, engine, &save, op, revision).0
+    }
+
+    #[test]
+    fn a_failed_save_puts_the_old_eq_back_and_keeps_the_document() {
+        let (mut inner, engine, a) = running();
+        let doc = inner.doc.clone();
+        let err = edit(&mut inner, &engine, false).unwrap_err();
+        assert!(err.contains("disk full") && err.contains("not applied"), "{err}");
+        assert_eq!(engine.peq().as_deref(), Some(a.as_str()));
+        assert_eq!(inner.applied.as_deref(), Some(a.as_str()));
+        assert_eq!(inner.doc, doc);
+        assert!(!inner.hold);
+    }
+
+    #[test]
+    fn a_failed_save_whose_undo_is_refused_says_the_eq_is_off() {
+        let (mut inner, engine, _) = running();
+        engine.then(&[OK, EQ_OFF]);
+        let err = edit(&mut inner, &engine, false).unwrap_err();
+        assert!(err.contains("the EQ is off"), "{err}");
+        assert_eq!(engine.peq(), None);
+        assert_eq!(inner.applied, None);
+        assert!(inner.hold && matches!(inner.status, Status::Error { .. }));
+    }
+
+    #[test]
+    fn a_failed_save_that_cannot_be_undone_says_the_change_is_still_playing() {
+        let (mut inner, engine, _) = running();
+        engine.then(&[OK, PREVIOUS, PREVIOUS]);
+        let err = edit(&mut inner, &engine, false).unwrap_err();
+        assert!(err.contains("still playing"), "{err}");
+        assert!(inner.applied.as_deref().unwrap().contains("g=5"), "{:?}", inner.applied);
+        assert!(inner.hold);
+    }
+
+    #[test]
+    fn a_failed_save_into_an_unknown_state_says_so() {
+        let (mut inner, engine, _) = running();
+        engine.then(&[OK, UNKNOWN, UNKNOWN]);
+        let err = edit(&mut inner, &engine, false).unwrap_err();
+        assert!(err.contains("known state"), "{err}");
+        assert!(inner.hold && !engine.peq_known());
+    }
+
+    #[test]
+    fn a_refused_change_keeps_its_message_across_track_changes() {
+        let (mut inner, engine, a) = running();
+        engine.then(&[PREVIOUS]);
+        edit(&mut inner, &engine, true).unwrap_err();
+        let shown = (inner.status.clone(), inner.detail.clone());
+        assert!(matches!(shown.0, Status::Error { .. }));
+        let calls = engine.calls.borrow().len();
+        track_with(&mut inner, &engine);
+        assert_eq!((inner.status.clone(), inner.detail.clone()), shown);
+        assert_eq!(engine.calls.borrow().len(), calls, "the old EQ is known to be in place");
+        assert_eq!(engine.peq().as_deref(), Some(a.as_str()));
+    }
+
+    #[test]
+    fn an_unknown_state_is_cleared_only_by_a_confirmed_reinstall() {
+        let (mut inner, engine, a) = running();
+        engine.then(&[UNKNOWN]);
+        edit(&mut inner, &engine, true).unwrap_err();
+        assert!(inner.hold);
+        // The record still says `a`, but the player cannot vouch for it: the next track
+        // reinstalls `a` rather than trusting the record.
+        engine.then(&[UNKNOWN]);
+        track_with(&mut inner, &engine);
+        assert_eq!(engine.calls.borrow().last().unwrap().as_deref(), Some(a.as_str()));
+        assert!(inner.hold && matches!(inner.status, Status::Error { .. }));
+        // This time it goes in, so the error clears and the status comes from the player.
+        track_with(&mut inner, &engine);
+        assert!(!inner.hold);
+        assert!(matches!(inner.status, Status::Active { .. }), "{:?}", inner.status);
+        assert_eq!(inner.detail, None);
+    }
+
+    #[test]
+    fn active_needs_the_player_to_confirm_the_exact_curve() {
+        let (mut inner, engine, _) = running();
+        engine.heard.set(false);
+        track_with(&mut inner, &engine);
+        assert!(matches!(inner.status, Status::Pending { .. }), "{:?}", inner.status);
     }
 }

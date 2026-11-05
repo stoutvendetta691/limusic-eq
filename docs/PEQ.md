@@ -99,11 +99,26 @@ Imports are two-step. `preview_peq_import` opens a file picker in the backend, p
 |---|---|---|
 | off | Off | switched off, no preset, or nothing to apply |
 | pending | Off (waiting for audio to confirm) | applied, but no audio has played through it yet |
-| active | Active: name | the playing deck's `af` contains `@peq` and audio is flowing |
+| active | Active: name | every deck's `af` contains exactly the selected EQ, and audio is flowing |
 | error | Error: reason | libmpv refused the graph, or the state could not be loaded |
 
-The status never says Active on the strength of a setting alone. Active means libmpv reported audio
-output parameters with the stage in place.
+The status never says Active on the strength of a setting alone. Active means every deck reports
+exactly the selected EQ in its filter chain, the player knows what the decks hold, and libmpv
+reported audio output parameters.
+
+### When a change is refused
+
+`Player::set_peq` says what it left behind:
+
+| Result | Meaning | What the app does |
+|---|---|---|
+| `Previous` | Both decks are back on the chain from before the call | Error with "Nothing was changed"; it stays up until the user changes something |
+| `EqOff` | The old chain would not go back; both decks run without the EQ, other effects kept | Error saying the EQ is off for now; the stored preset is reinstalled when the next track starts |
+| `Unknown` | Nothing could be installed on every deck | Error saying the state is unknown. The player stops trusting its record: the next request for any EQ, even the same one, is installed rather than skipped, and the app retries at the next track. The error clears only after an install succeeds |
+
+If saving fails after the player accepted a change, the app takes the change back the same way
+and reports what the player actually answered: restored, EQ off, unsaved change still playing, or
+unknown.
 
 ## Portable build
 

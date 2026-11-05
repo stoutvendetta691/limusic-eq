@@ -50,9 +50,11 @@ $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer
 if (-not (Test-Path $vswhere)) { Fail 'Visual Studio Build Tools are not installed (vswhere.exe not found).' }
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (-not $vs) { Fail 'Visual Studio is installed without the MSVC x64 tools ("Desktop development with C++").' }
-$sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
-if (-not $sevenZip) { $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe' }
-if (-not (Test-Path $sevenZip)) { Fail '7-Zip is required to unpack the libmpv archive.' }
+# 7-Zip on PATH, else its default install folder. (Strict mode: never read a property of a
+# lookup that may have found nothing.)
+$sevenZipCommand = Get-Command 7z -ErrorAction SilentlyContinue
+$sevenZip = if ($sevenZipCommand) { $sevenZipCommand.Source } else { Join-Path $env:ProgramFiles '7-Zip\7z.exe' }
+if (-not (Test-Path -LiteralPath $sevenZip)) { Fail '7-Zip is required to unpack the libmpv archive (not on PATH and not in Program Files\7-Zip).' }
 # The pinned Rust, for this build only, without changing the machine's rustup default.
 $rustToolchain = "$($Inputs.tools.rust)-x86_64-pc-windows-msvc"
 & rustup toolchain install $rustToolchain --profile minimal | Out-Null

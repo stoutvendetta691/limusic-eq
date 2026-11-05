@@ -201,9 +201,9 @@ const REVERB_PRESETS: [(&str, &[u8]); 6] = [
 /// The second deck is built on the first preload and never before, so nobody who leaves crossfade
 /// off pays for it. With the setting off, `b` stays empty and every path below is the single-mpv
 /// one it always was (the lookahead goes into mpv's own playlist, gaplessly).
-/// Tests only: decides which filter chains [`apply_filters`] pretends mpv refused.
+/// Tests only: decides which (deck, chain) pairs [`apply_filters`] pretends mpv refused.
 #[cfg(test)]
-type RefuseChain = Box<dyn Fn(&AudioFilters) -> bool + Send>;
+type RefuseChain = Box<dyn Fn(usize, &AudioFilters) -> bool + Send>;
 
 struct Decks {
     af: Mutex<AudioFilters>,
@@ -263,6 +263,10 @@ struct Decks {
     /// The native window mpv draws the picture into, 0 for none (the render API). See
     /// [`Player::set_video_window`].
     wid: AtomicI64,
+    /// Set when a refused EQ change could be neither undone nor replaced by EQ off, so the decks
+    /// may not hold what `af` says. Until a [`Player::set_peq`] succeeds, nothing is taken on
+    /// trust: the same chain is installed again rather than skipped, and nothing is confirmed.
+    peq_unknown: AtomicBool,
     /// Tests only: refuse any chain this returns true for, as if mpv had, to exercise rollback.
     #[cfg(test)]
     refuse: Mutex<Option<RefuseChain>>,
@@ -479,6 +483,7 @@ impl Player {
             video_visible: AtomicBool::new(false),
             on_new_deck: OnceLock::new(),
             wid: AtomicI64::new(0),
+            peq_unknown: AtomicBool::new(false),
             #[cfg(test)]
             refuse: Mutex::new(None),
         });
@@ -959,7 +964,9 @@ impl Player {
         let mut af = self.decks.af.lock().unwrap();
         let previous = af.clone();
         let wanted = AudioFilters { peq: chain.map(Arc::from), ..previous.clone() };
-        if wanted.peq == previous.peq {
+        let unknown = &self.decks.peq_unknown;
+        // Skipping a no-op is only safe while the decks are known to hold `previous`.
+        if wanted.peq == previous.peq && !unknown.load(Ordering::SeqCst) {
             return Ok(());
         }
         // Checked on its own first, so a refusal is blamed on the EQ and not on whichever other
@@ -973,6 +980,7 @@ impl Player {
         };
         let Err(e) = on_both(&wanted) else {
             *af = wanted;
+            unknown.store(false, Ordering::SeqCst);
             return Ok(());
         };
         let reason = match e {
@@ -982,15 +990,18 @@ impl Player {
         };
         let had_eq = previous.peq.is_some();
         if on_both(&previous).is_ok() {
+            unknown.store(false, Ordering::SeqCst);
             return Err(PeqError { reason, left: PeqFallback::Previous });
         }
         // Without an EQ before, "EQ off" is the chain that was just refused; no point retrying.
         let eq_off = AudioFilters { peq: None, ..previous };
         if had_eq && on_both(&eq_off).is_ok() {
             *af = eq_off;
+            unknown.store(false, Ordering::SeqCst);
             return Err(PeqError { reason, left: PeqFallback::EqOff });
         }
         tracing::error!(%reason, "EQ change refused and neither the old chain nor EQ off went back");
+        unknown.store(true, Ordering::SeqCst);
         Err(PeqError { reason, left: PeqFallback::Unknown })
     }
 
@@ -999,13 +1010,23 @@ impl Player {
         self.decks.af.lock().unwrap().peq.as_deref().map(str::to_owned)
     }
 
-    /// Whether the heard deck is actually running audio through a chain that holds the EQ. A
+    /// Whether the decks are known to hold what [`Self::peq`] reports. False after a refused
+    /// change that could be neither undone nor replaced by EQ off, until a later
+    /// [`Self::set_peq`] succeeds.
+    pub fn peq_known(&self) -> bool {
+        !self.decks.peq_unknown.load(Ordering::SeqCst)
+    }
+
+    /// Whether `expected` is what is being heard: the state is known, every deck that exists
+    /// reports exactly that EQ in its filter chain, and the heard deck has audio running. A
     /// successful [`Self::set_peq`] on a deck with nothing loaded only proves the graph can be
     /// built (a probe instance built it); this is the evidence that it is being heard.
-    pub fn peq_confirmed(&self) -> bool {
-        let mpv = self.decks.active_mpv();
-        mpv.get_property::<MpvNode>("audio-out-params").is_ok()
-            && mpv.get_property::<String>("af").is_ok_and(|af| af.contains("@peq"))
+    pub fn peq_confirmed(&self, expected: &str) -> bool {
+        self.peq_known()
+            && (0..2)
+                .filter_map(|deck| self.decks.mpv(deck))
+                .all(|mpv| mpv.get_property::<String>("af").is_ok_and(|af| af.contains(expected)))
+            && self.decks.active_mpv().get_property::<MpvNode>("audio-out-params").is_ok()
     }
 
     /// Sample rate of what the heard deck is decoding, once a file is open.
@@ -1042,7 +1063,7 @@ fn ensure_reverb_asset(decks: &Decks, preset: u8) -> Result<std::path::PathBuf, 
 fn apply_filters(decks: &Decks, deck: usize, af: &AudioFilters) -> Result<(), Error> {
     let Some(mpv) = decks.mpv(deck) else { return Ok(()) };
     #[cfg(test)]
-    if decks.refuse.lock().unwrap().as_ref().is_some_and(|refuse| refuse(af)) {
+    if decks.refuse.lock().unwrap().as_ref().is_some_and(|refuse| refuse(deck, af)) {
         return Err(Error::Peq("refused by the test".into()));
     }
     let mut chain = af_chain(af.gain[deck], 0, 1.0);

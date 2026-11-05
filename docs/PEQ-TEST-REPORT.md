@@ -21,7 +21,7 @@ listed as not run), **Not run**.
 | 7 | Coexistence with tempo, pitch, reverb, normalization | Pass | `eq_keeps_its_place_while_other_effects_change` |
 | 8 | Live changes, 30-minute session | Partial | Changes apply without restart (tested through the player API). The 30-minute listening test needs a person and a Windows PC. |
 | 9 | Persistence without the original file | Pass | `import_selects_and_keeps_an_untouched_copy`, `storage_round_trips_and_damage_falls_back_safely` |
-| 10 | Failure recovery | Pass, one path untested | Rejected graph keeps the last working chain. If the old chain cannot go back, the EQ comes off and other effects stay; if nothing can be installed, the error says the state is unknown (three tests with injected refusals). Damaged storage falls back to the last good copy with EQ off. Invalid operations change nothing. The database-write-failure path in the app is reviewed but has no automated test. |
+| 10 | Failure recovery | Pass | Player, with refusals injected per deck: a rejected graph keeps the last working chain; a refusal on the second deck after the first changed puts both back; if the old chain will not go back, both decks go to EQ off and other effects stay; if nothing can be installed, the state is marked unknown and the same EQ is reinstalled, not skipped, on the next request. App, with a scripted player: a failed save restores the old EQ, or reports EQ off, still-playing or unknown from the player's actual answers; a refused change keeps its message across track changes; an unknown state clears only after a confirmed reinstall. Damaged storage falls back to the last good copy with EQ off. Invalid operations change nothing. |
 | 11 | Portable completeness | Partial | Build script pins libmpv, the cipher snapshot, Rust, Node, pnpm and the Tauri CLI, and checks imports. MSVC and SDK are recorded and pinned after the first Windows build. The ZIP has not been built or checked on Windows yet. |
 
 ## Automated tests
@@ -30,9 +30,9 @@ Commands and results from this run:
 
 | Command | Result |
 |---|---|
-| `cargo test -p player --lib peq` | 23 passed |
-| `cargo test -p limusic-app --lib peq` | 5 passed |
-| `cargo test -p limusic-app --lib` | 273 passed, 1 failed (see below), 6 ignored |
+| `cargo test -p player --lib peq` | 27 passed |
+| `cargo test -p limusic-app --lib peq` | 12 passed |
+| `cargo test -p limusic-app --lib` | 280 passed, 1 failed (see below), 6 ignored |
 | `cargo clippy -p limusic-app -p player --all-targets`, and `-p limusic-app --features portable` | no warnings in EQ code (the remaining warnings are all in upstream files) |
 | `cargo fmt --all -- --check` | clean |
 | `pnpm check` (ui) | 0 errors, 0 warnings |
@@ -101,7 +101,7 @@ was the behavior before the EQ too, and the EQ does not add a limiter.
 | Tool pins | Rust 1.97.0 (installed by the script), Node 22.23.4, pnpm 10.28.0, Tauri CLI 2.11.5. MSVC and Windows SDK: recorded, pinned after the first good build. |
 | Fresh build finds its exe | Fixed after review: the script looked for the exe before building, so a clean build always failed at staging. It now removes old exes, builds, then looks. |
 | ZIP determinism | Not run. Sorted entries and fixed timestamps are in the script. Building twice and comparing hashes is still to do. |
-| `build-portable.ps1`, `verify-portable.ps1` | Not run. Written and reviewed by hand. No PowerShell was available to run them here. |
+| `build-portable.ps1`, `verify-portable.ps1` | Not run. Written and reviewed by hand; no PowerShell was available to run them here. After the second review, every optional lookup (7-Zip on PATH, WebView2 and Smart App Control registry values, missing ZIP or folder, unreadable manifest) is checked before a property is read, since strict mode stops the script otherwise. Cases to try on Windows: 7-Zip only in Program Files, 7-Zip missing, WebView2 per-user only, WebView2 missing, no Smart App Control value. |
 
 **Cross-compiled preview: not built.** The MSVC target needs Microsoft's C runtime and Windows SDK,
 which `cargo-xwin` downloads from `aka.ms`. This environment's network policy blocks that host. The
@@ -120,6 +120,14 @@ An independent review of the delivery found no unrelated changes and raised thes
 | Windows 10 claimed | Target is Windows 11 only; `verify-portable.ps1` warns on Windows 10 |
 | LS/HS and BW Oct not accepted | Agreed v1 contract (decided 2026-11-05): PK/PEQ/LSC/HSC with Q only; every other form is refused with its line number. Docs now match the parser exactly. APO's own definitions of the other forms could not be checked from the build environment. |
 | Tool versions not pinned | Rust, Node and pnpm pinned exactly; MSVC and SDK recorded, pinned after first build |
+
+### Second review (2026-11-05)
+
+| Point | Change |
+|---|---|
+| 7-Zip lookup stops the build under strict mode | Fixed: the PATH lookup is checked before its `.Source` is read; then Program Files; then a clear error |
+| Verifier stops on a missing registry entry | Fixed: registry values are read through a guarded helper, so missing WebView2 and Smart App Control entries are reported, not fatal. Missing ZIP, folder or manifest are reported too. |
+| Unknown recovery state not kept | Fixed: the player keeps an explicit unknown flag, reinstalls instead of skipping while it is set, and confirms Active only when every deck reports the exact EQ. The app holds the error until an install is confirmed, and the failed-save path uses the player's answers. 4 new player tests, 7 new app tests. |
 
 ## Not run yet (needs a Windows PC)
 

@@ -242,9 +242,10 @@ fn rejected_eq_keeps_the_last_working_chain() {
     assert_eq!(p.mpv().get_property::<String>("af").unwrap(), before);
 }
 
-/// A player with pitch shifted and the 12-band EQ on, plus a second, different EQ to try.
+/// A player with both decks, pitch shifted and the 12-band EQ on, plus a second, different EQ.
 fn player_with_effects(dir: &Path) -> (Player, String, String) {
     let p = Player::new(dir.to_str().unwrap()).unwrap();
+    p.idle_mpv().unwrap();
     let first = dsp::filter_chain(&fixture("synthetic-12-bands.txt")).unwrap();
     let second = dsp::filter_chain(&fixture("he400se-oratory1990-harman2018.txt")).unwrap();
     p.set_pitch(2).unwrap();
@@ -252,7 +253,7 @@ fn player_with_effects(dir: &Path) -> (Player, String, String) {
     (p, first, second)
 }
 
-fn refuse(p: &Player, when: impl Fn(&AudioFilters) -> bool + Send + 'static) {
+fn refuse(p: &Player, when: impl Fn(usize, &AudioFilters) -> bool + Send + 'static) {
     *p.decks.refuse.lock().unwrap() = Some(Box::new(when));
 }
 
@@ -262,7 +263,7 @@ fn a_change_mpv_refuses_puts_the_old_chain_back() {
     let (p, first, second) = player_with_effects(dir.path());
     let before = p.mpv().get_property::<String>("af").unwrap();
     let refused = second.clone();
-    refuse(&p, move |af| af.peq.as_deref() == Some(refused.as_str()));
+    refuse(&p, move |_, af| af.peq.as_deref() == Some(refused.as_str()));
     let err = p.set_peq(Some(second)).unwrap_err();
     assert_eq!(err.left, PeqFallback::Previous, "{err}");
     assert_eq!(p.peq().as_deref(), Some(first.as_str()));
@@ -273,7 +274,7 @@ fn a_change_mpv_refuses_puts_the_old_chain_back() {
 fn when_the_old_chain_cannot_go_back_the_eq_comes_off_and_the_rest_stays() {
     let dir = tempfile::tempdir().unwrap();
     let (p, _, second) = player_with_effects(dir.path());
-    refuse(&p, |af| af.peq.is_some());
+    refuse(&p, |_, af| af.peq.is_some());
     let err = p.set_peq(Some(second)).unwrap_err();
     assert_eq!(err.left, PeqFallback::EqOff, "{err}");
     assert_eq!(p.peq(), None);
@@ -285,7 +286,75 @@ fn when_the_old_chain_cannot_go_back_the_eq_comes_off_and_the_rest_stays() {
 fn when_nothing_can_be_installed_it_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let (p, _, second) = player_with_effects(dir.path());
-    refuse(&p, |_| true);
+    refuse(&p, |_, _| true);
     let err = p.set_peq(Some(second)).unwrap_err();
     assert_eq!(err.left, PeqFallback::Unknown, "{err}");
+    assert!(!p.peq_known());
+}
+
+/// The filter chain each deck reports, deck a first.
+fn decks_af(p: &Player) -> Vec<String> {
+    (0..2).filter_map(|d| p.decks.mpv(d)).map(|m| m.get_property::<String>("af").unwrap()).collect()
+}
+
+#[test]
+fn a_second_deck_refusal_undoes_the_first_deck_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, first, second) = player_with_effects(dir.path());
+    let before = decks_af(&p);
+    assert_eq!(before.len(), 2);
+    let refused = second.clone();
+    // Deck a takes the new EQ; deck b refuses it.
+    refuse(&p, move |deck, af| deck == 1 && af.peq.as_deref() == Some(refused.as_str()));
+    let err = p.set_peq(Some(second)).unwrap_err();
+    assert_eq!(err.left, PeqFallback::Previous, "{err}");
+    assert_eq!(decks_af(&p), before, "deck a must not keep the refused EQ");
+    assert_eq!(p.peq().as_deref(), Some(first.as_str()));
+    assert!(p.peq_known());
+}
+
+#[test]
+fn a_second_deck_that_will_not_go_back_takes_both_decks_to_eq_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, _, second) = player_with_effects(dir.path());
+    refuse(&p, |deck, af| deck == 1 && af.peq.is_some());
+    let err = p.set_peq(Some(second)).unwrap_err();
+    assert_eq!(err.left, PeqFallback::EqOff, "{err}");
+    for af in decks_af(&p) {
+        assert!(!af.contains("@peq") && af.contains("rubberband"), "{af}");
+    }
+    assert!(p.peq_known());
+}
+
+#[test]
+fn after_an_unknown_state_reselecting_the_old_eq_really_reinstalls_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, first, second) = player_with_effects(dir.path());
+    // Deck b refuses everything, so deck a ends up wherever the last attempt (EQ off) left it.
+    refuse(&p, |deck, _| deck == 1);
+    let err = p.set_peq(Some(second)).unwrap_err();
+    assert_eq!(err.left, PeqFallback::Unknown, "{err}");
+    assert!(!p.peq_known());
+    // The record still says `first`, but deck a is not running it.
+    assert_eq!(p.peq().as_deref(), Some(first.as_str()));
+    assert!(!decks_af(&p)[0].contains(&first));
+
+    // Asking for that same EQ again must install it, not report success from the record.
+    *p.decks.refuse.lock().unwrap() = None;
+    p.set_peq(Some(first.clone())).unwrap();
+    assert!(p.peq_known());
+    for af in decks_af(&p) {
+        assert!(af.contains(&first) && af.contains("rubberband"), "{af}");
+    }
+    assert!(!p.peq_confirmed(&first), "nothing is playing, so nothing is heard yet");
+}
+
+#[test]
+fn while_unknown_a_failed_retry_stays_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, first, second) = player_with_effects(dir.path());
+    refuse(&p, |deck, _| deck == 1);
+    assert_eq!(p.set_peq(Some(second)).unwrap_err().left, PeqFallback::Unknown);
+    assert_eq!(p.set_peq(Some(first)).unwrap_err().left, PeqFallback::Unknown);
+    assert!(!p.peq_known());
 }

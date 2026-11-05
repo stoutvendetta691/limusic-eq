@@ -46,13 +46,24 @@ function Report($status, $check, $detail) {
     Write-Host ('[{0}] {1}: {2}' -f $status, $check, $detail) -ForegroundColor $color
 }
 function Sha256($p) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() }
+# A registry value, or $null when the key or the value is absent. Strict mode throws on reading a
+# property that is not there, so check before reading.
+function RegValue($path, $name) {
+    $item = Get-ItemProperty -LiteralPath $path -ErrorAction SilentlyContinue
+    if ($null -eq $item -or $null -eq $item.PSObject.Properties[$name]) { return $null }
+    return $item.PSObject.Properties[$name].Value
+}
 
 # --- 1. ZIP --------------------------------------------------------------------------------------
 if ($Zip) {
-    $Zip = (Resolve-Path $Zip).Path
+    if (-not (Test-Path -LiteralPath $Zip -PathType Leaf)) {
+        Write-Host "ERROR: $Zip not found." -ForegroundColor Red; exit 1
+    }
+    $Zip = (Resolve-Path -LiteralPath $Zip).Path
     $sumFile = "$Zip.sha256"
-    if (Test-Path $sumFile) {
-        $expected = ((Get-Content $sumFile -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+    if (Test-Path -LiteralPath $sumFile) {
+        $sumText = "$(Get-Content -LiteralPath $sumFile -Raw)".Trim()
+        $expected = if ($sumText) { ($sumText -split '\s+')[0].ToLowerInvariant() } else { '(empty file)' }
         $actual = Sha256 $Zip
         if ($actual -eq $expected) { Report PASS 'ZIP checksum' $actual }
         else { Report FAIL 'ZIP checksum' "expected $expected, got $actual. Download it again."; }
@@ -71,7 +82,10 @@ if ($Zip) {
     }
 }
 if (-not $Folder) { $Folder = $PSScriptRoot }
-$Folder = (Resolve-Path $Folder).Path
+if (-not (Test-Path -LiteralPath $Folder -PathType Container)) {
+    Write-Host "ERROR: folder $Folder not found." -ForegroundColor Red; exit 1
+}
+$Folder = (Resolve-Path -LiteralPath $Folder).Path
 $exe = Join-Path $Folder 'limusic.exe'
 
 # --- 2. Files ------------------------------------------------------------------------------------
@@ -79,9 +93,12 @@ $manifestPath = Join-Path $Folder 'runtime-manifest.json'
 if (-not (Test-Path $manifestPath)) {
     Report FAIL 'Files' "runtime-manifest.json not found in $Folder. Is this the Limusic-PEQ folder?"
 } else {
-    $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
+    $manifest = $null
+    try { $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json } catch { }
+    $listed = if ($manifest -and $manifest.PSObject.Properties['files']) { @($manifest.files) } else { @() }
     $bad = @()
-    foreach ($f in $manifest.files) {
+    if (-not $listed.Count) { $bad += 'runtime-manifest.json is unreadable or lists no files' }
+    foreach ($f in $listed) {
         $p = Join-Path $Folder ($f.path -replace '/', '\')
         if (-not (Test-Path -LiteralPath $p)) { $bad += "missing $($f.path)" }
         elseif ((Sha256 $p) -ne $f.sha256) { $bad += "changed $($f.path)" }
@@ -90,7 +107,7 @@ if (-not (Test-Path $manifestPath)) {
         if (-not (Test-Path (Join-Path $Folder $required))) { $bad += "missing $required" }
     }
     if ($bad) { Report FAIL 'Files' ($bad -join '; ') }
-    else { Report PASS 'Files' "$(@($manifest.files).Count) files match runtime-manifest.json" }
+    else { Report PASS 'Files' "$($listed.Count) files match runtime-manifest.json" }
 }
 
 # --- 3. Windows ----------------------------------------------------------------------------------
@@ -105,7 +122,7 @@ $wv = $null
 foreach ($key in "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$WebView2Guid",
                  "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\$WebView2Guid",
                  "HKCU:\Software\Microsoft\EdgeUpdate\Clients\$WebView2Guid") {
-    $pv = (Get-ItemProperty -Path $key -Name pv -ErrorAction SilentlyContinue).pv
+    $pv = RegValue $key 'pv'
     if ($pv -and $pv -ne '0.0.0.0') { $wv = "$pv ($($key.Split(':')[0]))"; break }
 }
 if ($wv) { Report PASS 'WebView2 runtime' $wv }
@@ -123,7 +140,7 @@ if ($marked.Count) {
 } else { Report INFO 'Download mark' 'none' }
 
 # --- 6. Policies (information only) --------------------------------------------------------------
-$sac = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -Name VerifiedAndReputablePolicyState -ErrorAction SilentlyContinue).VerifiedAndReputablePolicyState
+$sac = RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' 'VerifiedAndReputablePolicyState'
 $sacText = switch ($sac) { 0 { 'off' } 1 { 'ON: unsigned apps such as this one are blocked' } 2 { 'evaluation mode' } default { 'not present' } }
 Report INFO 'Smart App Control' $sacText
 try {
