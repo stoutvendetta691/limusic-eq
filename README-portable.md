@@ -1,6 +1,6 @@
 # Limusic PEQ, portable for Windows x64
 
-This is an unofficial build of [Limusic](https://github.com/SimoHypers/limusic) 1.4.0-rc.4 with a
+This is an unofficial build of [Limusic](https://github.com/SimoHypers/limusic) 1.5.0-rc.1 with a
 parametric equalizer (PEQ) added. It runs from a folder, needs no installer and no administrator
 rights, and does not update itself. It is not made or supported by the Limusic authors.
 
@@ -25,7 +25,8 @@ The two hashes must be the same. If they differ, download the ZIP again.
 
 1. Unpack the ZIP into a folder you can write to, such as `Documents\Limusic-PEQ`. Do not run it
    from inside the ZIP.
-2. Double-click `limusic.exe`. `libmpv-2.dll` must stay in the same folder.
+2. Double-click `limusic.exe`. `libmpv-2.dll` and the `vcruntime` folder must stay in the same
+   folder. `vcruntime` holds the Microsoft Visual C++ runtime, which only karaoke uses.
 
 **First start.** Windows marks downloaded files. Because this build is not code-signed, Windows
 SmartScreen may show "Windows protected your PC". If the download is one you trust and your

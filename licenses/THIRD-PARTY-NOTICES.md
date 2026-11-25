@@ -53,7 +53,17 @@ versions. This list was written by hand from the feature list and is not a compl
   for lyrics romanization. It is under the NAIST/IPADIC license, a BSD-style license that requires
   this notice to be kept with copies.
 
+## vcruntime\ (Microsoft Visual C++ runtime)
+
+`vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll` and `msvcp140_1.dll`, copied from the
+Visual Studio redistributable folder of the machine that built the ZIP (versions in
+`BUILD-INFO.json`, `vcRuntime`). They are Microsoft redistributable files under the Visual Studio
+license terms, shipped as upstream Limusic's installer ships them. Only karaoke loads them.
+
 ## Not included
 
 The Microsoft Edge WebView2 Runtime is part of Windows or installed separately by the user. It is
 not part of this package.
+
+Karaoke downloads ONNX Runtime and its separation models on first use, as upstream Limusic does.
+They are stored in the app's data folder, not in this package.

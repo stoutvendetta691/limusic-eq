@@ -103,7 +103,7 @@ if (-not (Test-Path $manifestPath)) {
         if (-not (Test-Path -LiteralPath $p)) { $bad += "missing $($f.path)" }
         elseif ((Sha256 $p) -ne $f.sha256) { $bad += "changed $($f.path)" }
     }
-    foreach ($required in 'limusic.exe', 'libmpv-2.dll') {
+    foreach ($required in 'limusic.exe', 'libmpv-2.dll', 'vcruntime\vcruntime140.dll') {
         if (-not (Test-Path (Join-Path $Folder $required))) { $bad += "missing $required" }
     }
     if ($bad) { Report FAIL 'Files' ($bad -join '; ') }

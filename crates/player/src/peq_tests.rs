@@ -59,7 +59,7 @@ fn render(
     mpv.set_property("keep-open", true).unwrap();
     mpv.set_property("pause", true).unwrap();
     setup(&p);
-    p.load(input.to_str().unwrap(), &HashMap::new(), None, None).unwrap();
+    p.load(input.to_str().unwrap(), &HashMap::new(), None, None, false).unwrap();
     p.play().unwrap();
     wait_for("render EOF", 20.0, || p.mpv().get_property::<bool>("eof-reached").unwrap_or(false));
     p.stop().unwrap();

@@ -199,6 +199,37 @@ if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'licenses') | Out-Null
 Copy-Item $exe (Join-Path $Stage 'limusic.exe')
 Copy-Item $dll (Join-Path $Stage 'libmpv-2.dll')
+# Karaoke (upstream 1.5) loads ONNX Runtime by full path only when it is switched on, and that
+# runtime needs the VC++ runtime 14.44 or newer. Like upstream's installer, ship it in
+# `vcruntime\` next to the exe (the app's resource folder), so karaoke works on a PC without the
+# Visual C++ Redistributable. limusic.exe itself does not import these (static CRT).
+$vcStage = Join-Path $Stage 'vcruntime'
+New-Item -ItemType Directory -Force -Path $vcStage | Out-Null
+$redistRoot = Join-Path $vs 'VC\Redist\MSVC'
+$redistTxt = Join-Path $vs 'VC\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt'
+$redistVersion = $null
+if (Test-Path -LiteralPath $redistTxt) { $redistVersion = (Get-Content -Raw -LiteralPath $redistTxt).Trim() }
+if (-not $redistVersion) {
+    $newest = @(Get-ChildItem -Directory -LiteralPath $redistRoot -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^\d+\.\d+\.\d+' } | Sort-Object { [version]$_.Name } -Descending)
+    if ($newest.Count) { $redistVersion = $newest[0].Name }
+}
+if (-not $redistVersion) { Fail "No VC++ redistributable found under $redistRoot." }
+$crt = @(Get-ChildItem -Directory -LiteralPath (Join-Path $redistRoot "$redistVersion\x64") -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue |
+    Sort-Object Name -Descending)
+if (-not $crt.Count) { Fail "No Microsoft.VC*.CRT folder in $redistRoot\$redistVersion\x64." }
+$vcRuntime = [ordered]@{}
+foreach ($name in 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll') {
+    $src = Join-Path $crt[0].FullName $name
+    if (-not (Test-Path -LiteralPath $src)) { Fail "Missing $name in $($crt[0].FullName)." }
+    $vi = (Get-Item -LiteralPath $src).VersionInfo
+    if (-not ($vi.FileMajorPart -gt 14 -or ($vi.FileMajorPart -eq 14 -and $vi.FileMinorPart -ge 44))) {
+        Fail "$name is $($vi.FileMajorPart).$($vi.FileMinorPart); karaoke needs 14.44 or newer. Update Visual Studio Build Tools."
+    }
+    Copy-Item -LiteralPath $src (Join-Path $vcStage $name)
+    $vcRuntime[$name] = "$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart).$($vi.FilePrivatePart)"
+}
+Write-Host "  VC++ runtime for karaoke: $redistVersion ($($vcRuntime['vcruntime140.dll']))"
 Copy-Item (Join-Path $Root 'README-portable.md') $Stage
 Copy-Item (Join-Path $Root 'scripts\verify-portable.ps1') $Stage
 Copy-Item (Join-Path $Root 'LICENSE') (Join-Path $Stage 'licenses\LICENSE-Limusic-GPL-3.0.txt')
@@ -225,6 +256,7 @@ $buildInfo = [ordered]@{
     libmpv         = $Inputs.libmpv
     tools          = $toolVersions
     toolDrift      = @($toolDrift)
+    vcRuntime      = $vcRuntime
     cipherRegistry = [ordered]@{ url = $Inputs.cipherRegistry.url; sha256 = $Inputs.cipherRegistry.sha256; players = $cipherPlayers }
     lastFmKeys     = $lastFmKeys
     # -StageOnly re-staged an earlier build; the inputs above are then what this run checked,
@@ -243,7 +275,7 @@ $files = Get-ChildItem -Recurse -File $Stage | Sort-Object FullName | ForEach-Ob
 [ordered]@{
     files   = @($files)
     imports = [ordered]@{ 'limusic.exe' = $exeImports; 'libmpv-2.dll' = $mpvImports }
-    note    = 'Every import is part of Windows except libmpv-2.dll, which ships alongside. WebView2 is the system Evergreen runtime.'
+    note    = 'Every import is part of Windows except libmpv-2.dll, which ships alongside. vcruntime\ is loaded by full path only when karaoke is on. WebView2 is the system Evergreen runtime.'
 } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 (Join-Path $Stage 'runtime-manifest.json')
 
 # --- 5. ZIP --------------------------------------------------------------------------------------

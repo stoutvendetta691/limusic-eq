@@ -1,7 +1,8 @@
 # Parametric EQ: test report
 
 **Date:** 2026-11-04, revised 2026-11-05 after the delivery review (see "Review fixes")
-**Source:** fork of Limusic `v1.4.0-rc.4` (commit `d1937ecc5ddee25fb84222141b7bc67d762dec3d`), branch `peq`
+**Source:** fork of Limusic `v1.5.0-rc.1` (commit `dd45316ed7e3b3c85c3f969cd6c18da0db3e16cf`), branch `peq`.
+First written against `v1.4.0-rc.4`; see "Moved to 1.5.0-rc.1" at the end for what was re-run.
 **Where tests ran:** Linux x86_64 build container (Ubuntu), system libmpv 0.37 with FFmpeg 6.1,
 Rust 1.97.0, Node 22.23.4, pnpm 10.28.0. **No test has run on Windows yet.** See "Not run yet" below.
 
@@ -140,3 +141,25 @@ An independent review of the delivery found no unrelated changes and raised thes
 4. The 30-minute listening session with live edits, seeks and at least 10 transitions.
 5. UI review at 900×620 and 1200×800, light and dark, 100% and 150% scaling, keyboard-only editing.
 6. Sign-in, search, playlists, streaming, local files and media keys in the portable build.
+
+## Moved to 1.5.0-rc.1 (2026-11-25)
+
+The EQ commits were rebased from `v1.4.0-rc.4` onto `v1.5.0-rc.1` (520 upstream commits, including
+karaoke, a settings search and Listen Together changes). Conflicts were in four files, each an
+upstream addition next to an EQ addition, and both were kept. One EQ test needed the new `live`
+argument of `Player::load`. Re-run on Linux with system libmpv from mpv 0.37 (client API 2.2), as before:
+
+| Command | Result |
+|---|---|
+| `cargo test -p player --lib peq` | 27 passed (includes the rendered-response checks) |
+| `cargo test -p limusic-app --lib peq` | 12 passed |
+| `cargo test -p limusic-app --lib` | 349 passed, 1 failed (`dead_address_does_not_block_the_live_one`, the proxy issue above), 11 ignored |
+| `cargo test -p player --lib` | 51 passed, 1 failed (`reverb_playback_clock_survives_seeks_and_live_controls`, the known flaky upstream test; passed 3 of 3 re-runs alone) |
+| `cargo check -p limusic-app --all-targets`, with and without `--features portable` | both build |
+| `cargo fmt --all -- --check` | clean |
+| `pnpm check`, `pnpm test` (33/33), `pnpm build` plain and portable | pass |
+
+Packaging changes for 1.5: the build script now ships the VC++ runtime in `vcruntime\` for
+karaoke (as upstream's installer does), and `combase.dll` and `dbghelp.dll`, both part of Windows
+and on upstream's own import allow-list, were added to the allowed imports. Still not run on
+Windows.

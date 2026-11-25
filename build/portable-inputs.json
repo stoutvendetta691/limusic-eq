@@ -11,8 +11,8 @@
   },
   "upstream": {
     "repo": "https://github.com/SimoHypers/limusic",
-    "tag": "v1.4.0-rc.4",
-    "commit": "d1937ecc5ddee25fb84222141b7bc67d762dec3d"
+    "tag": "v1.5.0-rc.1",
+    "commit": "dd45316ed7e3b3c85c3f969cd6c18da0db3e16cf"
   },
   "libmpv": {
     "url": "https://github.com/SimoHypers/limusic/releases/download/deps/libmpv-2-x86_64-20260610-git-304426c.7z",
@@ -34,9 +34,11 @@
     "bcrypt.dll",
     "bcryptprimitives.dll",
     "cfgmgr32.dll",
+    "combase.dll",
     "comctl32.dll",
     "crypt32.dll",
     "d2d1.dll",
+    "dbghelp.dll",
     "dwmapi.dll",
     "dwrite.dll",
     "gdi32.dll",
