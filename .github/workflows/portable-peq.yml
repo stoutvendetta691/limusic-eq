@@ -1,0 +1,60 @@
+name: Portable PEQ build (Windows x64)
+
+# Builds Limusic-PEQ-win-x64-portable.zip with scripts/build-portable.ps1 on a GitHub-hosted
+# Windows runner and attaches the ZIP and its .sha256 to the run as a downloadable artifact.
+#
+# Why a runner: the build needs MSVC, the Windows SDK, the pinned libmpv-2.dll from GitHub
+# releases and the v8 crate's prebuilt MSVC library. windows-latest has the first two installed
+# and can download the rest. Nothing is signed, released or uploaded anywhere but this run.
+#
+# Run it from Actions > "Portable PEQ build (Windows x64)" > Run workflow, or by pushing to `peq`.
+# The ZIP is under the run's "Artifacts" section when it finishes (about 20-30 minutes cold).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [peq]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-peq-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # Exact pins from build/portable-inputs.json, so the script's tool check passes without
+      # -AllowToolDrift. MSVC and the SDK are unpinned there; the script prints what it used.
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.28.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.23.4
+
+      - name: Build the portable ZIP
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts\build-portable.ps1
+
+      - name: Show the checksum
+        shell: powershell
+        run: Get-Content dist\Limusic-PEQ-win-x64-portable.zip.sha256
+
+      - name: Upload the ZIP
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Limusic-PEQ-win-x64-portable
+          path: |
+            dist/Limusic-PEQ-win-x64-portable.zip
+            dist/Limusic-PEQ-win-x64-portable.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
