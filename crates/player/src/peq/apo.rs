@@ -234,6 +234,29 @@ fn parse_filter(rest: &str) -> Result<Band, FieldError> {
     Ok(band)
 }
 
+/// `curve` as Equalizer APO text, the form [`parse`] reads back to the same values. Switched-off
+/// bands are written `OFF`, and each band keeps the token its file spelled it with (`PEQ` stays
+/// `PEQ`). Numbers are written in full (`{}` of the `f64`), so nothing is rounded on the way out.
+pub fn write(curve: &Curve) -> String {
+    let mut out = format!("Preamp: {} dB\n", curve.preamp);
+    for (i, b) in curve.bands.iter().enumerate() {
+        let token = b.source.as_deref().unwrap_or(match b.kind {
+            FilterType::Peaking => "PK",
+            FilterType::LowShelf => "LSC",
+            FilterType::HighShelf => "HSC",
+        });
+        out += &format!(
+            "Filter {}: {} {token} Fc {} Hz Gain {} dB Q {}\n",
+            i + 1,
+            if b.enabled { "ON" } else { "OFF" },
+            b.freq,
+            b.gain,
+            b.q
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,5 +383,23 @@ mod tests {
         ] {
             assert!(parse(bad.as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn write_reads_back_to_the_same_curve() {
+        let text = "Preamp: -6.5 dB\nFilter 1: ON PEQ Fc 1000 Hz Gain -3.25 dB Q 1.41\n\
+                    Filter 2: OFF LSC Fc 105 Hz Gain 5.5 dB Q 0.71\nFilter 3: ON HSC Fc 10000 Hz Gain 2 dB Q 0.7071\n";
+        let curve = parse(text.as_bytes()).unwrap();
+        let written = write(&curve);
+        assert!(written.contains("Filter 1: ON PEQ Fc 1000 Hz Gain -3.25 dB Q 1.41"), "{written}");
+        assert!(written.contains("Filter 2: OFF LSC"), "{written}");
+        assert_eq!(parse(written.as_bytes()).unwrap(), curve);
+        let mut app_made = curve.clone();
+        app_made.bands.iter_mut().for_each(|b| b.source = None);
+        assert!(write(&app_made).contains("Filter 1: ON PK Fc"));
+        assert_eq!(
+            parse(write(&app_made).as_bytes()).unwrap().bands[2].kind,
+            FilterType::HighShelf
+        );
     }
 }

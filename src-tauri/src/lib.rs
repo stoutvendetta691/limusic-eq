@@ -2,6 +2,7 @@
 
 mod appicon;
 mod audioproxy;
+mod autoeq;
 mod autopause;
 mod blocked;
 mod cipher;
@@ -1152,6 +1153,7 @@ pub fn run() {
             // the first note out already goes through it.
             let peq = Arc::new(peq::Peq::new(db.clone()));
             app.manage(peq.clone());
+            app.manage(Arc::new(autoeq::AutoEq::default()));
 
             app_state.set_auto_pause_enabled(
                 app_state.db.get_setting("auto_pause_other_audio").as_deref() == Some("true"),
@@ -1450,6 +1452,10 @@ pub fn run() {
             commands::get_peq_state,
             commands::preview_peq_import,
             commands::commit_peq_change,
+            commands::audition_peq,
+            commands::autoeq_search,
+            commands::preview_autoeq_import,
+            commands::export_peq_preset,
             commands::get_queue,
             commands::get_playback,
             commands::video_stream,

@@ -41,6 +41,9 @@ pub struct Imported {
     pub imported_at: u64,
     /// The file as it was read, so the import can be audited without the original.
     pub source_text: String,
+    /// Where it was downloaded from, for a preset fetched from AutoEQ. `None` for a picked file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -176,6 +179,11 @@ pub enum Op {
         token: u64,
         name: String,
     },
+    /// A new preset from scratch (the EQ panel's flat starting point), selected.
+    Create {
+        name: String,
+        curve: Curve,
+    },
 }
 
 fn unique_name(doc: &Doc, name: &str, except: Option<u32>) -> Result<String, String> {
@@ -243,6 +251,18 @@ pub fn apply_op(doc: &Doc, op: Op, pending: &HashMap<u64, Imported>) -> Result<D
             if next.selected == Some(id) {
                 next.selected = None;
             }
+        }
+        Op::Create { name, curve } => {
+            curve.validate().map_err(|e| e.to_string())?;
+            let name = unique_name(&next, &name, None)?;
+            let preset = Preset {
+                id: next.next_id,
+                name,
+                working: curve,
+                imported: None,
+                derived_from: None,
+            };
+            add(&mut next, preset)?;
         }
         Op::ImportAndSelect { token, name } => {
             let imported =
@@ -447,6 +467,16 @@ impl Peq {
     /// Read and validate a preset file without applying anything. `bytes` is at most
     /// [`peq::MAX_FILE_BYTES`] + 1 long (the caller reads no more than that).
     pub async fn preview(&self, file_name: String, bytes: &[u8]) -> Preview {
+        self.preview_from(file_name, bytes, None).await
+    }
+
+    /// [`Self::preview`] for text that was downloaded, remembering where from.
+    pub async fn preview_from(
+        &self,
+        file_name: String,
+        bytes: &[u8],
+        origin: Option<String>,
+    ) -> Preview {
         let mut inner = self.inner.lock().await;
         match apo::parse(bytes) {
             Ok(curve) => {
@@ -463,6 +493,7 @@ impl Peq {
                         file_name: file_name.clone(),
                         imported_at: now(),
                         source_text: String::from_utf8_lossy(bytes).into_owned(),
+                        origin,
                     },
                 );
                 Preview {
@@ -475,6 +506,34 @@ impl Peq {
             }
             Err(issues) => Preview { token: None, file_name, curve: None, headroom: None, issues },
         }
+    }
+
+    /// Let the selected preset be heard as `curve` while it is being edited (a band dragged in
+    /// the EQ panel), without saving anything or bumping the revision. Value-only changes are
+    /// retuned in place by the player, so this can run many times a second. The edit is kept by
+    /// a [`Self::commit`] of the same curve when the drag ends; `None` instead puts back what is
+    /// stored. Nothing is emitted, so a drag does not flood other windows.
+    pub async fn audition(
+        &self,
+        app: &AppHandle,
+        id: u32,
+        curve: Option<Curve>,
+        expected: u64,
+    ) -> Result<(), String> {
+        let state = app.state::<Arc<AppState>>();
+        let mut inner = self.inner.lock().await;
+        let result = audition_with(&mut inner, &state.player, id, curve, expected);
+        if result.is_err() {
+            Self::emit(app, &Self::snapshot(&inner));
+        }
+        result
+    }
+
+    /// The APO text of a preset's working curve, for Export.
+    pub async fn export_text(&self, id: u32) -> Result<(String, String), String> {
+        let inner = self.inner.lock().await;
+        let p = inner.doc.preset(id)?;
+        Ok((p.name.clone(), apo::write(&p.working)))
     }
 
     /// A new file is playing (or the same one started over): check the EQ can run at its rate,
@@ -491,6 +550,8 @@ impl Peq {
 /// What [`Peq`] needs from the player. `player::Player` is the real one; tests script their own.
 pub trait Engine {
     fn set_peq(&self, chain: Option<String>) -> Result<(), PeqError>;
+    /// `set_peq` that retunes the running filters in place when only values change.
+    fn tune_peq(&self, chain: Option<String>) -> Result<(), PeqError>;
     fn peq(&self) -> Option<String>;
     fn peq_known(&self) -> bool;
     fn peq_confirmed(&self, expected: &str) -> bool;
@@ -500,6 +561,9 @@ pub trait Engine {
 impl Engine for player::Player {
     fn set_peq(&self, chain: Option<String>) -> Result<(), PeqError> {
         player::Player::set_peq(self, chain)
+    }
+    fn tune_peq(&self, chain: Option<String>) -> Result<(), PeqError> {
+        player::Player::tune_peq(self, chain)
     }
     fn peq(&self) -> Option<String> {
         player::Player::peq(self)
@@ -575,7 +639,9 @@ fn commit_with(
     // track rather than letting FFmpeg drop that band without a word.
     let bypass = rate_problem.as_ref().is_some_and(|(_, bands)| !bands.is_empty());
     let wanted = if bypass { None } else { chain.clone() };
-    if let Err(e) = engine.set_peq(wanted.clone()) {
+    // Retuned in place when only values changed (a field edit, the end of a drag), so the change
+    // is heard without a gap; otherwise a full install. Either way the error means the same.
+    if let Err(e) = engine.tune_peq(wanted.clone()) {
         // The player says what it fell back to; report that, not what was hoped for.
         let detail = refused_detail(&e, previous_chain.is_some());
         let message = e.to_string();
@@ -638,6 +704,55 @@ fn commit_with(
         }
     }
     (Ok(Peq::snapshot(inner)), true)
+}
+
+/// The body of [`Peq::audition`].
+fn audition_with(
+    inner: &mut Inner,
+    engine: &dyn Engine,
+    id: u32,
+    curve: Option<Curve>,
+    expected: u64,
+) -> Result<(), String> {
+    if inner.recovery.as_deref().is_some_and(|r| r.contains("newer version")) {
+        return Err(inner.recovery.clone().unwrap());
+    }
+    if expected != inner.doc.revision {
+        return Err("These EQ settings were changed elsewhere; showing the latest.".into());
+    }
+    let stored = inner.doc.desired_chain();
+    let chain = match curve {
+        // Hearing an edit needs the EQ on, with this preset playing; otherwise the drag is only
+        // an edit, kept by the commit at its end.
+        Some(c) if inner.doc.enabled && inner.doc.selected == Some(id) => {
+            c.validate().map_err(|e| e.to_string())?;
+            let too_high = engine
+                .sample_rate()
+                .is_some_and(|rate| !c.bands_at_or_above_nyquist(rate).is_empty());
+            if too_high || inner.bypassed {
+                return Ok(()); // the commit says why it cannot play on this track
+            }
+            dsp::filter_chain(&c)
+        }
+        Some(_) => return Ok(()),
+        None if inner.bypassed => None,
+        None => stored,
+    };
+    if engine.peq_known() && inner.applied == chain {
+        return Ok(());
+    }
+    match engine.tune_peq(chain.clone()) {
+        Ok(()) => {
+            inner.applied = chain;
+            Ok(())
+        }
+        Err(e) => {
+            let detail = refused_detail(&e, inner.applied.is_some());
+            let message = e.to_string();
+            refused(inner, engine, e.reason, detail);
+            Err(message)
+        }
+    }
 }
 
 /// What taking back an applied but unsaved change achieved.
@@ -772,6 +887,7 @@ mod tests {
             file_name: "x.txt".into(),
             imported_at: 1,
             source_text: String::new(),
+            origin: None,
         }
     }
 
@@ -928,6 +1044,9 @@ mod tests {
                 }
             }
         }
+        fn tune_peq(&self, chain: Option<String>) -> Result<(), PeqError> {
+            self.set_peq(chain)
+        }
         fn peq(&self) -> Option<String> {
             self.installed.borrow().clone()
         }
@@ -983,6 +1102,89 @@ mod tests {
         let op = Op::EditCurve { id: 1, curve: curve(5.0) };
         let revision = inner.doc.revision;
         commit_with(inner, engine, &save, op, revision).0
+    }
+
+    #[test]
+    fn audition_is_heard_but_not_saved_until_the_commit() {
+        let (mut inner, engine, stored) = running();
+        let doc = inner.doc.clone();
+        let rev = doc.revision;
+        for gain in [1.0, 2.5, 4.0] {
+            audition_with(&mut inner, &engine, 1, Some(curve(gain)), rev).unwrap();
+        }
+        let heard = dsp::filter_chain(&curve(4.0));
+        assert_eq!(engine.peq(), heard);
+        assert_eq!(inner.applied, heard);
+        assert_eq!(inner.doc, doc, "an audition never changes the document");
+        // The drag's end commits the same curve: already installed, so nothing is reinstalled.
+        let calls = engine.calls.borrow().len();
+        let save = |_: &[(&str, Option<&str>)]| Ok(());
+        let op = Op::EditCurve { id: 1, curve: curve(4.0) };
+        commit_with(&mut inner, &engine, &save, op, rev).0.unwrap();
+        assert_eq!(engine.calls.borrow().len(), calls + 1);
+        assert_eq!(engine.peq(), heard);
+        assert_eq!(inner.doc.revision, rev + 1);
+        assert_ne!(Some(stored), heard);
+    }
+
+    #[test]
+    fn a_cancelled_audition_puts_back_what_is_stored() {
+        let (mut inner, engine, stored) = running();
+        let rev = inner.doc.revision;
+        audition_with(&mut inner, &engine, 1, Some(curve(9.0)), rev).unwrap();
+        audition_with(&mut inner, &engine, 1, None, rev).unwrap();
+        assert_eq!(engine.peq().as_deref(), Some(stored.as_str()));
+        assert_eq!(inner.applied.as_deref(), Some(stored.as_str()));
+    }
+
+    #[test]
+    fn audition_only_plays_through_an_enabled_selected_eq() {
+        let (mut inner, engine, stored) = running();
+        let rev = inner.doc.revision;
+        let calls = engine.calls.borrow().len();
+        // Another preset, a stale revision, a bad curve: nothing reaches the player.
+        audition_with(&mut inner, &engine, 99, Some(curve(9.0)), rev).unwrap();
+        assert!(audition_with(&mut inner, &engine, 1, Some(curve(9.0)), rev + 7).is_err());
+        let mut bad = curve(9.0);
+        bad.bands[0].q = 0.0;
+        assert!(audition_with(&mut inner, &engine, 1, Some(bad), rev).is_err());
+        // A band the track's rate cannot play is left to the commit to report.
+        let mut high = curve(9.0);
+        high.bands[0].freq = 30_000.0;
+        audition_with(&mut inner, &engine, 1, Some(high), rev).unwrap();
+        assert_eq!(engine.calls.borrow().len(), calls);
+        assert_eq!(engine.peq().as_deref(), Some(stored.as_str()));
+        // Switched off: an edit is still accepted (the commit keeps it) but not heard.
+        inner.doc.enabled = false;
+        audition_with(&mut inner, &engine, 1, Some(curve(9.0)), rev).unwrap();
+        assert_eq!(engine.calls.borrow().len(), calls);
+    }
+
+    #[test]
+    fn a_refused_audition_is_reported_like_a_refused_change() {
+        let (mut inner, engine, stored) = running();
+        let rev = inner.doc.revision;
+        engine.then(&[PREVIOUS]);
+        let err = audition_with(&mut inner, &engine, 1, Some(curve(9.0)), rev).unwrap_err();
+        assert!(err.contains("refused"), "{err}");
+        assert!(matches!(inner.status, Status::Error { .. }) && inner.hold);
+        assert_eq!(inner.applied.as_deref(), Some(stored.as_str()));
+    }
+
+    #[test]
+    fn create_adds_a_selected_preset_with_no_import() {
+        let doc = with_import();
+        let flat = Curve { preamp: 0.0, bands: curve(0.0).bands };
+        let next = apply_op(
+            &doc,
+            Op::Create { name: "Flat".into(), curve: flat.clone() },
+            &HashMap::new(),
+        )
+        .unwrap();
+        let p = next.selected_preset().unwrap();
+        assert_eq!((p.name.as_str(), &p.working, p.imported.is_none()), ("Flat", &flat, true));
+        let taken = doc.presets[0].name.clone();
+        assert!(apply_op(&doc, Op::Create { name: taken, curve: flat }, &HashMap::new()).is_err());
     }
 
     #[test]

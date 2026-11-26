@@ -266,6 +266,69 @@ pub async fn preview_peq_import(
     Ok(Some(peq.preview(file_name, &bytes).await))
 }
 
+/// Hear the selected preset as `curve` while it is being dragged, without saving (see
+/// `peq::Peq::audition`). `None` puts back what is stored.
+#[tauri::command]
+pub async fn audition_peq(
+    app: AppHandle,
+    peq: State<'_, Arc<crate::peq::Peq>>,
+    id: u32,
+    curve: Option<player::peq::Curve>,
+    expected_revision: u64,
+) -> Result<(), String> {
+    peq.audition(&app, id, curve, expected_revision).await
+}
+
+/// Headphones in the AutoEQ index matching `query` (fetched once a session).
+#[tauri::command]
+pub async fn autoeq_search(
+    autoeq: State<'_, Arc<crate::autoeq::AutoEq>>,
+    query: String,
+) -> Result<Vec<crate::autoeq::Entry>, String> {
+    autoeq.search(&query).await
+}
+
+/// Download one AutoEQ entry's preset and preview it like a picked file. Nothing is applied or
+/// stored until `commit_peq_change` gets the preview's token.
+#[tauri::command]
+pub async fn preview_autoeq_import(
+    autoeq: State<'_, Arc<crate::autoeq::AutoEq>>,
+    peq: State<'_, Arc<crate::peq::Peq>>,
+    path: String,
+) -> Result<crate::peq::Preview, String> {
+    let (entry, bytes, url) = autoeq.fetch(&path).await?;
+    Ok(peq.preview_from(format!("{}.txt", entry.label()), &bytes, Some(url)).await)
+}
+
+/// Save a preset as an Equalizer APO .txt file the user picks. `false` if they cancelled.
+#[tauri::command]
+pub async fn export_peq_preset(
+    app: AppHandle,
+    peq: State<'_, Arc<crate::peq::Peq>>,
+    id: u32,
+) -> Result<bool, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (name, text) = peq.export_text(id).await?;
+    // Characters Windows refuses in a file name.
+    let file: String = name
+        .chars()
+        .map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c })
+        .collect();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .add_filter("Equalizer preset", &["txt"])
+            .set_file_name(format!("{file}.txt"))
+            .blocking_save_file()
+            .and_then(|f| f.into_path().ok())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(path) = picked else { return Ok(false) };
+    std::fs::write(&path, text).map_err(|e| format!("The preset could not be saved: {e}"))?;
+    Ok(true)
+}
+
 /// One EQ change (see `peq::Op`), applied and saved together, against the revision the window
 /// last saw.
 #[tauri::command]
