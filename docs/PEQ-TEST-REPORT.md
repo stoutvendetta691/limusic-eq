@@ -1,8 +1,8 @@
 # Parametric EQ: test report
 
 **Date:** 2026-11-04, revised 2026-11-05 after the delivery review (see "Review fixes")
-**Source:** fork of Limusic `v1.5.0-rc.1` (commit `dd45316ed7e3b3c85c3f969cd6c18da0db3e16cf`), branch `peq`.
-First written against `v1.4.0-rc.4`; see "Moved to 1.5.0-rc.1" at the end for what was re-run.
+**Source:** fork of Limusic `v1.5.0-rc.2` (commit `d9f7dcf89510a2f6cb105bd8d9b2a5eed34eb2af`), branch `peq`.
+First written against `v1.4.0-rc.4`; see "Moved to 1.5.0-rc.1" and "Moved to 1.5.0-rc.2" at the end for what was re-run.
 **Where tests ran:** Linux x86_64 build container (Ubuntu), system libmpv 0.37 with FFmpeg 6.1,
 Rust 1.97.0, Node 22.23.4, pnpm 10.28.0. **No test has run on Windows yet.** See "Not run yet" below.
 
@@ -163,3 +163,18 @@ Packaging changes for 1.5: the build script now ships the VC++ runtime in `vcrun
 karaoke (as upstream's installer does), and `combase.dll` and `dbghelp.dll`, both part of Windows
 and on upstream's own import allow-list, were added to the allowed imports. Still not run on
 Windows.
+
+## Moved to 1.5.0-rc.2 (2026-11-26)
+
+Rebased onto `v1.5.0-rc.2` (46 upstream commits: lyrics, home, history and translation fixes; no
+change to the player crate, the Windows workflow or the import allow-list). No conflicts.
+
+| Command | Result |
+|---|---|
+| `cargo test -p player --lib peq` | 27 passed |
+| `cargo test -p limusic-app --lib` (includes the 12 EQ tests) | 353 passed, 1 failed (`dead_address_does_not_block_the_live_one`, the proxy issue above), 11 ignored |
+| `cargo check -p limusic-app --features portable --all-targets` | builds |
+| `cargo fmt --all -- --check` | clean |
+| `pnpm check`, `pnpm test` (33/33), `pnpm build` plain and portable | pass |
+
+Still not run on Windows.

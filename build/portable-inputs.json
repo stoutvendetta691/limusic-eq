@@ -11,8 +11,8 @@
   },
   "upstream": {
     "repo": "https://github.com/SimoHypers/limusic",
-    "tag": "v1.5.0-rc.1",
-    "commit": "dd45316ed7e3b3c85c3f969cd6c18da0db3e16cf"
+    "tag": "v1.5.0-rc.2",
+    "commit": "d9f7dcf89510a2f6cb105bd8d9b2a5eed34eb2af"
   },
   "libmpv": {
     "url": "https://github.com/SimoHypers/limusic/releases/download/deps/libmpv-2-x86_64-20260610-git-304426c.7z",

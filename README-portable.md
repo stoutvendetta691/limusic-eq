@@ -1,6 +1,6 @@
 # Limusic PEQ, portable for Windows x64
 
-This is an unofficial build of [Limusic](https://github.com/SimoHypers/limusic) 1.5.0-rc.1 with a
+This is an unofficial build of [Limusic](https://github.com/SimoHypers/limusic) 1.5.0-rc.2 with a
 parametric equalizer (PEQ) added. It runs from a folder, needs no installer and no administrator
 rights, and does not update itself. It is not made or supported by the Limusic authors.
 
