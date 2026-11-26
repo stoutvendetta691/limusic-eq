@@ -358,3 +358,165 @@ fn while_unknown_a_failed_retry_stays_unknown() {
     assert_eq!(p.set_peq(Some(first)).unwrap_err().left, PeqFallback::Unknown);
     assert!(!p.peq_known());
 }
+
+/// [`render`], with `live` run once the file is open and its audio chain built (paused before
+/// the first sample is written), so it acts on a running graph the way a drag in the app does.
+fn render_live(
+    dir: &Path,
+    input: &Path,
+    rate: u32,
+    setup: impl FnOnce(&Player),
+    live: impl FnOnce(&Player),
+) -> (Vec<f64>, Vec<f64>) {
+    let p = Player::new(dir.to_str().unwrap()).unwrap();
+    let output = dir.join(format!("render-live-{}.pcm", rate));
+    let _ = std::fs::remove_file(&output);
+    let mpv = p.mpv();
+    mpv.set_property("ao", "pcm").unwrap();
+    mpv.set_property("ao-pcm-file", output.to_str().unwrap()).unwrap();
+    mpv.set_property("ao-pcm-waveheader", false).unwrap();
+    mpv.set_property("audio-format", "float").unwrap();
+    mpv.set_property("audio-samplerate", rate as i64).unwrap();
+    mpv.set_property("audio-channels", "stereo").unwrap();
+    mpv.set_property("keep-open", true).unwrap();
+    mpv.set_property("pause", true).unwrap();
+    setup(&p);
+    p.load(input.to_str().unwrap(), &HashMap::new(), None, None, false).unwrap();
+    wait_for("audio chain", 10.0, || p.mpv().get_property::<MpvNode>("audio-out-params").is_ok());
+    live(&p);
+    p.play().unwrap();
+    wait_for("render EOF", 20.0, || p.mpv().get_property::<bool>("eof-reached").unwrap_or(false));
+    p.stop().unwrap();
+    wait_for("render unload", 2.0, || p.mpv().get_property::<String>("path").is_err());
+    let raw = std::fs::read(&output).unwrap();
+    let samples: Vec<f64> =
+        raw.chunks_exact(4).map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f64).collect();
+    (
+        samples.iter().step_by(2).copied().collect(),
+        samples.iter().skip(1).step_by(2).copied().collect(),
+    )
+}
+
+#[test]
+fn tune_retunes_a_running_graph_in_place() {
+    use crate::peq::{Band, FilterType};
+    let dir = tempfile::tempdir().unwrap();
+    let rate = 48_000;
+    let input = dir.path().join("impulse-live.wav");
+    // The impulse five seconds in: with the untimed `pcm` output, mpv has already filtered well
+    // over a second into its buffers by the time the paused deck reports a running chain. A real
+    // audio device buffers about 0.2 s, which is how soon a change is heard in the app.
+    let at = rate as usize * 5;
+    float_wav(&input, rate, rate as usize * 8, |n| if n == at { IMPULSE as f32 } else { 0.0 });
+    let band =
+        |id, kind, freq, gain, q| Band { id, enabled: true, kind, freq, gain, q, source: None };
+    let from = Curve {
+        preamp: -3.0,
+        bands: vec![
+            band(1, FilterType::Peaking, 1000.0, 6.0, 1.0),
+            band(2, FilterType::LowShelf, 105.0, 4.0, 0.71),
+        ],
+    };
+    // Every retunable value moves: preamp, and each band's frequency, gain and Q.
+    let to = Curve {
+        preamp: -7.5,
+        bands: vec![
+            band(1, FilterType::Peaking, 2500.0, -9.0, 4.0),
+            band(2, FilterType::LowShelf, 60.0, 8.5, 1.2),
+        ],
+    };
+    let (installed, wanted) = (dsp::filter_chain(&from).unwrap(), dsp::filter_chain(&to).unwrap());
+    let mut after = None;
+    let (left, right) = render_live(
+        dir.path(),
+        &input,
+        rate,
+        |p| p.set_peq(Some(installed.clone())).unwrap(),
+        |p| {
+            p.tune_peq(Some(wanted.clone())).unwrap();
+            after = Some((
+                p.mpv().get_property::<String>("af").unwrap(),
+                p.peq(),
+                p.peq_confirmed(&wanted),
+            ));
+        },
+    );
+    let (af, peq, confirmed) = after.unwrap();
+    // Retuned, not rebuilt: mpv's option still names the graph the deck was built from.
+    assert!(af.contains("f=1000") && !af.contains("f=2500"), "chain was rebuilt: {af}");
+    assert_eq!(peq.as_deref(), Some(wanted.as_str()));
+    assert!(confirmed, "the retuned EQ should count as heard");
+    let worst = probe_freqs(&to)
+        .into_iter()
+        .map(|f| {
+            (measured_db(&left, rate as f64, f, IMPULSE) - dsp::response_db(&to, rate as f64, f))
+                .abs()
+        })
+        .fold(0.0, f64::max);
+    assert!(worst < 0.01, "retuned response is {worst} dB off the new curve");
+    assert_eq!(left, right);
+}
+
+#[test]
+fn tune_falls_back_to_a_full_install_when_the_shape_changes() {
+    use crate::peq::{Band, FilterType};
+    let dir = tempfile::tempdir().unwrap();
+    let rate = 48_000;
+    let input = dir.path().join("impulse-shape.wav");
+    // The impulse five seconds in: with the untimed `pcm` output, mpv has already filtered well
+    // over a second into its buffers by the time the paused deck reports a running chain. A real
+    // audio device buffers about 0.2 s, which is how soon a change is heard in the app.
+    let at = rate as usize * 5;
+    float_wav(&input, rate, rate as usize * 8, |n| if n == at { IMPULSE as f32 } else { 0.0 });
+    let band =
+        |id, kind, freq, gain, q| Band { id, enabled: true, kind, freq, gain, q, source: None };
+    let from = Curve { preamp: -3.0, bands: vec![band(1, FilterType::Peaking, 1000.0, 6.0, 1.0)] };
+    let to = Curve {
+        preamp: -3.0,
+        bands: vec![
+            band(1, FilterType::HighShelf, 1000.0, 6.0, 1.0),
+            band(2, FilterType::Peaking, 200.0, -4.0, 2.0),
+        ],
+    };
+    let wanted = dsp::filter_chain(&to).unwrap();
+    let mut af = String::new();
+    let (left, _) = render_live(
+        dir.path(),
+        &input,
+        rate,
+        |p| p.set_peq(dsp::filter_chain(&from)).unwrap(),
+        |p| {
+            p.tune_peq(Some(wanted.clone())).unwrap();
+            af = p.mpv().get_property::<String>("af").unwrap();
+        },
+    );
+    assert!(af.contains("highshelf@b1") && af.contains("equalizer@b2"), "not reinstalled: {af}");
+    let worst = probe_freqs(&to)
+        .into_iter()
+        .map(|f| {
+            (measured_db(&left, rate as f64, f, IMPULSE) - dsp::response_db(&to, rate as f64, f))
+                .abs()
+        })
+        .fold(0.0, f64::max);
+    assert!(worst < 0.01, "reinstalled response is {worst} dB off");
+}
+
+#[test]
+fn tune_on_a_cold_deck_only_updates_the_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = Player::new(dir.path().to_str().unwrap()).unwrap();
+    let curve = fixture("synthetic-12-bands.txt");
+    let mut tuned = curve.clone();
+    tuned.preamp -= 1.0;
+    tuned.bands[0].gain += 0.5;
+    let (a, b) = (dsp::filter_chain(&curve).unwrap(), dsp::filter_chain(&tuned).unwrap());
+    p.set_peq(Some(a)).unwrap();
+    let probes = FILTER_PROBES.get();
+    p.tune_peq(Some(b.clone())).unwrap();
+    assert_eq!(FILTER_PROBES.get(), probes, "a value-only change must not spawn a probe instance");
+    assert_eq!(p.peq().as_deref(), Some(b.as_str()));
+    assert!(p.mpv().get_property::<String>("af").unwrap().contains(&b));
+    // Turning it off is never a retune.
+    p.tune_peq(None).unwrap();
+    assert_eq!(p.peq(), None);
+}

@@ -267,6 +267,10 @@ struct Decks {
     /// may not hold what `af` says. Until a [`Player::set_peq`] succeeds, nothing is taken on
     /// trust: the same chain is installed again rather than skipped, and nothing is confirmed.
     peq_unknown: AtomicBool,
+    /// Per deck, the `@peq` entry its `af` option was last set to. After [`Player::tune_peq`]
+    /// retunes a running graph in place this is older than `af.peq` (the values being heard);
+    /// the option catches up the next time the deck's chain is set, which every load does.
+    peq_installed: Mutex<[Option<Arc<str>>; 2]>,
     /// Tests only: refuse any chain this returns true for, as if mpv had, to exercise rollback.
     #[cfg(test)]
     refuse: Mutex<Option<RefuseChain>>,
@@ -484,6 +488,7 @@ impl Player {
             on_new_deck: OnceLock::new(),
             wid: AtomicI64::new(0),
             peq_unknown: AtomicBool::new(false),
+            peq_installed: Mutex::new([None, None]),
             #[cfg(test)]
             refuse: Mutex::new(None),
         });
@@ -1005,6 +1010,73 @@ impl Player {
         Err(PeqError { reason, left: PeqFallback::Unknown })
     }
 
+    /// [`Self::set_peq`] for a change that may be made many times a second (a band being
+    /// dragged). When only values differ from what each deck holds (see [`peq::dsp::retune`]),
+    /// they are sent to the running filters with `af-command`: no rebuild, so no gap, no click,
+    /// and tempo, pitch and reverb keep their state. A deck with no audio running only has its
+    /// option updated. Anything else, including a deck refusing a command, goes through
+    /// [`Self::set_peq`] with its rollback, so the result means the same as there.
+    pub fn tune_peq(&self, chain: Option<String>) -> Result<(), PeqError> {
+        if let Some(to) = chain.as_deref() {
+            if self.retune_in_place(to) {
+                return Ok(());
+            }
+        }
+        self.set_peq(chain)
+    }
+
+    /// The in-place half of [`Self::tune_peq`]. False when it could not be used; nothing that
+    /// matters has changed then (at most values a full install is about to replace).
+    fn retune_in_place(&self, to: &str) -> bool {
+        let mut af = self.decks.af.lock().unwrap();
+        if self.decks.peq_unknown.load(Ordering::SeqCst) || af.peq.is_none() {
+            return false;
+        }
+        if af.peq.as_deref() == Some(to) {
+            return true;
+        }
+        let installed = self.decks.peq_installed.lock().unwrap().clone();
+        let wanted = AudioFilters { peq: Some(Arc::from(to)), ..af.clone() };
+        let mut retuned = [false, false];
+        for deck in 0..2 {
+            let Some(mpv) = self.decks.mpv(deck) else { continue };
+            // Against what this deck was built from, not the last retune: the commands carry
+            // absolute values, so resending one is harmless and a deck that missed one catches up.
+            let Some(commands) =
+                installed[deck].as_deref().and_then(|from| peq::dsp::retune(from, to))
+            else {
+                return false;
+            };
+            #[cfg(test)]
+            if self
+                .decks
+                .refuse
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|refuse| refuse(deck, &wanted))
+            {
+                return false;
+            }
+            if mpv.get_property::<MpvNode>("audio-out-params").is_ok() {
+                for c in &commands {
+                    if mpv
+                        .command("af-command", &["peq", c.command, &c.argument, &c.target])
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+                retuned[deck] = true;
+            } else if apply_filters_with(&self.decks, deck, &wanted, false).is_err() {
+                return false;
+            }
+        }
+        tracing::trace!(?retuned, "EQ retuned in place");
+        *af = wanted;
+        true
+    }
+
     /// The EQ entry currently in the chain, if any.
     pub fn peq(&self) -> Option<String> {
         self.decks.af.lock().unwrap().peq.as_deref().map(str::to_owned)
@@ -1021,11 +1093,19 @@ impl Player {
     /// reports exactly that EQ in its filter chain, and the heard deck has audio running. A
     /// successful [`Self::set_peq`] on a deck with nothing loaded only proves the graph can be
     /// built (a probe instance built it); this is the evidence that it is being heard.
+    ///
+    /// After [`Self::tune_peq`] a deck's `af` still names the graph it was built from, with the
+    /// retuned values running inside it, so each deck is checked against what was installed on it.
     pub fn peq_confirmed(&self, expected: &str) -> bool {
+        let installed = self.decks.peq_installed.lock().unwrap().clone();
         self.peq_known()
-            && (0..2)
-                .filter_map(|deck| self.decks.mpv(deck))
-                .all(|mpv| mpv.get_property::<String>("af").is_ok_and(|af| af.contains(expected)))
+            && self.peq().as_deref() == Some(expected)
+            && (0..2).all(|deck| {
+                let Some(mpv) = self.decks.mpv(deck) else { return true };
+                installed[deck].as_deref().is_some_and(|chain| {
+                    mpv.get_property::<String>("af").is_ok_and(|af| af.contains(chain))
+                })
+            })
             && self.decks.active_mpv().get_property::<MpvNode>("audio-out-params").is_ok()
     }
 
@@ -1061,6 +1141,17 @@ fn ensure_reverb_asset(decks: &Decks, preset: u8) -> Result<std::path::PathBuf, 
 }
 
 fn apply_filters(decks: &Decks, deck: usize, af: &AudioFilters) -> Result<(), Error> {
+    apply_filters_with(decks, deck, af, true)
+}
+
+/// [`apply_filters`]; `probe: false` skips checking a cold deck's effect graphs on a probe
+/// instance, for [`Player::tune_peq`], whose graph differs only in values from one that passed.
+fn apply_filters_with(
+    decks: &Decks,
+    deck: usize,
+    af: &AudioFilters,
+    probe: bool,
+) -> Result<(), Error> {
     let Some(mpv) = decks.mpv(deck) else { return Ok(()) };
     #[cfg(test)]
     if decks.refuse.lock().unwrap().as_ref().is_some_and(|refuse| refuse(deck, af)) {
@@ -1117,7 +1208,7 @@ fn apply_filters(decks: &Decks, deck: usize, af: &AudioFilters) -> Result<(), Er
         }
         chain.push_str(peq);
     }
-    set_filter_chain(mpv, &chain).map_err(|e| {
+    set_filter_chain_with(mpv, &chain, probe).map_err(|e| {
         if af.reverb.enabled {
             Error::Reverb(e.to_string())
         } else if af.semitones != 0 || af.speed != 1.0 {
@@ -1126,16 +1217,22 @@ fn apply_filters(decks: &Decks, deck: usize, af: &AudioFilters) -> Result<(), Er
             Error::Mpv(e)
         }
     })?;
+    decks.peq_installed.lock().unwrap()[deck] = af.peq.clone();
     mpv.set_property("speed", af.speed)?;
     Ok(())
 }
 
+#[cfg(test)]
 fn set_filter_chain(mpv: &Mpv, chain: &str) -> Result<(), libmpv2::Error> {
+    set_filter_chain_with(mpv, chain, true)
+}
+
+fn set_filter_chain_with(mpv: &Mpv, chain: &str, probe: bool) -> Result<(), libmpv2::Error> {
     // `af set` initializes the graph and reports failure; writing the `af` property does not.
     // Cold decks only store the chain; probe effect graphs before accepting them.
     let needs_probe =
         chain.contains("@reverb") || chain.contains("@peq") || chain.contains(pitch_filter());
-    if needs_probe && mpv.get_property::<MpvNode>("audio-out-params").is_err() {
+    if probe && needs_probe && mpv.get_property::<MpvNode>("audio-out-params").is_err() {
         validate_lavfi(chain)?;
     }
     mpv.command("af", &["set", &quoted(chain)])

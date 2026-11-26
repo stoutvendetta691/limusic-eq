@@ -26,7 +26,8 @@ impl FilterType {
 pub fn filter_chain(curve: &Curve) -> Option<String> {
     let mut graph = Vec::new();
     if curve.preamp != 0.0 {
-        graph.push(format!("volume={}dB:precision=double", curve.preamp));
+        // Named so a preamp-only edit can be retuned with `af-command` too (see [`retune`]).
+        graph.push(format!("volume@{PREAMP_FILTER}={}dB:precision=double", curve.preamp));
     }
     // A cookbook peak or shelf at 0 dB is exactly the identity, so leaving it out changes nothing.
     for b in curve.bands.iter().filter(|b| b.enabled && b.gain != 0.0) {
@@ -46,6 +47,81 @@ pub fn filter_chain(curve: &Curve) -> Option<String> {
     let graph = graph.join(",");
     // Length quoting keeps mpv's option parser out of the graph's own commas and colons.
     Some(format!("@peq:lavfi=graph=%{}%{graph}", graph.len()))
+}
+
+/// The instance name of the preamp inside the `@peq` graph.
+const PREAMP_FILTER: &str = "pre";
+
+/// One live value change for a filter already running in the `@peq` graph: mpv's
+/// `af-command peq <command> <argument> <target>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retune {
+    /// The filter instance inside the graph, e.g. `equalizer@b3` or `volume@pre`.
+    pub target: String,
+    pub command: &'static str,
+    pub argument: String,
+}
+
+/// One filter of a graph [`filter_chain`] wrote: its `name@id` and its options in order.
+/// `name@id` and its `(key, value)` options, in order.
+type GraphFilter<'a> = (&'a str, Vec<(&'a str, &'a str)>);
+
+fn graph_filters(chain: &str) -> Option<Vec<GraphFilter<'_>>> {
+    let graph = chain.strip_prefix("@peq:lavfi=graph=%")?;
+    let (len, graph) = graph.split_once('%')?;
+    if len.parse::<usize>().ok()? != graph.len() {
+        return None;
+    }
+    graph
+        .split(',')
+        .map(|f| {
+            let (target, options) = f.split_once('=')?;
+            // A leading positional value (the preamp's `-6dB`) has the empty key.
+            let options =
+                options.split(':').map(|o| o.split_once('=').unwrap_or(("", o))).collect();
+            Some((target, options))
+        })
+        .collect()
+}
+
+/// The live commands that turn the running graph `from` into `to`, or `None` when they differ
+/// in more than values (a band added, removed, switched, retyped or reordered; the preamp or a
+/// band crossing 0 dB, which [`filter_chain`] leaves out). `Some(vec![])` means nothing to do.
+///
+/// Only the values FFmpeg retunes in place are sent: `f`, `w` and `g` of `equalizer`, `lowshelf`
+/// and `highshelf`, and `volume` of the preamp. Their coefficients are recomputed for the next
+/// sample without rebuilding the graph, so a dragged band moves without a gap or a click, and the
+/// rest of the chain (tempo, pitch, reverb) is never touched.
+pub fn retune(from: &str, to: &str) -> Option<Vec<Retune>> {
+    let (from, to) = (graph_filters(from)?, graph_filters(to)?);
+    if from.len() != to.len() {
+        return None;
+    }
+    let mut commands = Vec::new();
+    for ((target, old), (new_target, new)) in from.iter().zip(&to) {
+        let same_keys = old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.0 == b.0);
+        if target != new_target || !same_keys {
+            return None;
+        }
+        for ((key, before), (_, after)) in old.iter().zip(new) {
+            if before == after {
+                continue;
+            }
+            let command = match (target.split('@').next()?, *key) {
+                ("equalizer" | "lowshelf" | "highshelf", "f") => "f",
+                ("equalizer" | "lowshelf" | "highshelf", "w") => "w",
+                ("equalizer" | "lowshelf" | "highshelf", "g") => "g",
+                ("volume", "") => "volume",
+                _ => return None,
+            };
+            commands.push(Retune {
+                target: (*target).to_owned(),
+                command,
+                argument: (*after).to_owned(),
+            });
+        }
+    }
+    Some(commands)
 }
 
 /// RBJ Audio EQ Cookbook biquad `(b, a)`, unnormalized, for `band` at `sample_rate`.
@@ -163,7 +239,7 @@ mod tests {
             ],
         );
         c.bands[3].enabled = false;
-        let graph = "volume=-6dB:precision=double,\
+        let graph = "volume@pre=-6dB:precision=double,\
             equalizer@b1=f=1000:t=q:w=1.2:g=3:r=f64,\
             lowshelf@b2=f=105:t=q:w=0.71:g=5:r=f64";
         assert_eq!(filter_chain(&c).unwrap(), format!("@peq:lavfi=graph=%{}%{graph}", graph.len()));
@@ -174,7 +250,52 @@ mod tests {
         // A preamp alone still applies, as in APO.
         assert!(filter_chain(&curve(-3.0, vec![]))
             .unwrap()
-            .ends_with("volume=-3dB:precision=double"));
+            .ends_with("volume@pre=-3dB:precision=double"));
+    }
+
+    #[test]
+    fn retune_sends_only_changed_values_and_refuses_new_shapes() {
+        let bands = |g1: f64, f2: f64| {
+            vec![
+                band(1, FilterType::Peaking, 1000.0, g1, 1.2),
+                band(2, FilterType::LowShelf, f2, 5.0, 0.71),
+            ]
+        };
+        let chain = |c: &Curve| filter_chain(c).unwrap();
+        let a = curve(-6.0, bands(3.0, 105.0));
+        assert_eq!(retune(&chain(&a), &chain(&a)), Some(vec![]));
+
+        let mut b = curve(-7.5, bands(-2.5, 90.0));
+        b.bands[0].q = 2.0;
+        let cmd = |target: &str, command, argument: &str| Retune {
+            target: target.into(),
+            command,
+            argument: argument.into(),
+        };
+        assert_eq!(
+            retune(&chain(&a), &chain(&b)).unwrap(),
+            [
+                cmd("volume@pre", "volume", "-7.5dB"),
+                cmd("equalizer@b1", "w", "2"),
+                cmd("equalizer@b1", "g", "-2.5"),
+                cmd("lowshelf@b2", "f", "90"),
+            ]
+        );
+
+        // Anything that changes which filters run needs a rebuild.
+        let mut retyped = a.clone();
+        retyped.bands[1].kind = FilterType::HighShelf;
+        let mut off = a.clone();
+        off.bands[0].enabled = false;
+        let flat = curve(-6.0, bands(0.0, 105.0));
+        let no_preamp = curve(0.0, bands(3.0, 105.0));
+        let mut reordered = a.clone();
+        reordered.bands.reverse();
+        for other in [retyped, off, flat, no_preamp, reordered] {
+            assert_eq!(retune(&chain(&a), &chain(&other)), None, "{other:?}");
+        }
+        assert_eq!(retune(&chain(&a), "@peq:lavfi=graph=%3%abc"), None);
+        assert_eq!(retune("not a chain", &chain(&a)), None);
     }
 
     #[test]
