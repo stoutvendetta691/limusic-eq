@@ -1,7 +1,7 @@
 // The UI's only door to Rust. context/11 UI contract — commands in, events out. The UI never
 // touches YouTube; everything here is a Tauri command or event payload.
 import { invoke } from '@tauri-apps/api/core';
-import type { PeqOp, PeqPreview, PeqSnapshot } from './peq';
+import type { AutoEqEntry, Curve, PeqOp, PeqPreview, PeqSnapshot } from './peq';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { t } from './i18n.svelte';
 
@@ -520,6 +520,13 @@ export const getPeqState = () => invoke<PeqSnapshot>('get_peq_state');
 export const previewPeqImport = () => invoke<PeqPreview | null>('preview_peq_import');
 export const commitPeqChange = (op: PeqOp, expectedRevision: number) =>
 	invoke<PeqSnapshot>('commit_peq_change', { op, expectedRevision });
+/** Hear the selected preset as `curve` while it is dragged, unsaved; `null` puts back what is stored. */
+export const auditionPeq = (id: number, curve: Curve | null, expectedRevision: number) =>
+	invoke<void>('audition_peq', { id, curve, expectedRevision });
+export const autoEqSearch = (query: string) => invoke<AutoEqEntry[]>('autoeq_search', { query });
+export const previewAutoEqImport = (path: string) => invoke<PeqPreview>('preview_autoeq_import', { path });
+/** `false` when the user cancelled the save dialog. */
+export const exportPeqPreset = (id: number) => invoke<boolean>('export_peq_preset', { id });
 export const onPeqState = (cb: (s: PeqSnapshot) => void) =>
 	listen<PeqSnapshot>('peq-state', (e) => cb(e.payload));
 export const getQueue = () => invoke<QueueState>('get_queue');

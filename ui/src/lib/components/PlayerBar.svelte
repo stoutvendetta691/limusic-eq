@@ -19,6 +19,7 @@
 		ArrowUp01Icon,
 		ArrowDown01Icon,
 		PreferenceVerticalIcon,
+		EaseCurveControlPointsIcon,
 		GoBackward15SecIcon,
 		GoForward15SecIcon
 	} from '@hugeicons/core-free-icons';
@@ -94,6 +95,19 @@
 	const effectsOn = $derived(
 		playback.speed !== 1 || playback.semitones !== 0 || playback.reverb.enabled
 	);
+	// Lit while an EQ preset is on, for the same reason.
+	let eqOn = $state(false);
+	$effect(() => {
+		let stop: (() => void) | undefined;
+		let gone = false;
+		const show = (s: { enabled: boolean; selected: number | null }) => (eqOn = s.enabled && s.selected != null);
+		api.getPeqState().then(show, () => {});
+		api.onPeqState(show).then((un) => (gone ? un() : (stop = un)));
+		return () => {
+			gone = true;
+			stop?.();
+		};
+	});
 	const repeat = $derived(playback.queue.repeat ?? 'off');
 	// A podcast episode trades shuffle for speed and gets the 15-second skips either side of play.
 	const episode = $derived(!!playback.now?.isEpisode);
@@ -467,6 +481,17 @@
 			{#if link.status !== 'off'}<DevicePicker />{/if}
 			<!-- Speed, pitch and reverb are this desktop's player's; hidden while it controls a linked device. -->
 			{#if !link.remote}
+			<!-- The graphic EQ, one click from playback. It lights up while an EQ preset is on. -->
+			<Button
+				variant={ui.eqOpen ? 'secondary' : 'ghost'}
+				size="icon-sm"
+				onclick={() => (ui.eqOpen = !ui.eqOpen)}
+				aria-label={t('dialogs.eq.open')}
+				title={t('dialogs.eq.open')}
+				aria-expanded={ui.eqOpen}
+			>
+				<HugeiconsIcon icon={EaseCurveControlPointsIcon} class="h-5 w-5 {eqOn ? 'text-primary' : ''}" />
+			</Button>
 			<Button
 				variant={ui.tempoPitchOpen ? 'secondary' : 'ghost'}
 				size="icon-sm"

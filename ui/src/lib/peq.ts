@@ -12,7 +12,16 @@ export type Band = {
 	source?: string;
 };
 export type Curve = { preamp: number; bands: Band[] };
-export type Imported = { curve: Curve; fileName: string; importedAt: number; sourceText: string };
+export type Imported = {
+	curve: Curve;
+	fileName: string;
+	importedAt: number;
+	sourceText: string;
+	/** Where it was downloaded from (AutoEQ); absent for a picked file. */
+	origin?: string;
+};
+/** One headphone in AutoEQ's index (`src-tauri/src/autoeq.rs`). `path` is the key to import it. */
+export type AutoEqEntry = { name: string; source: string; rig?: string; path: string };
 export type PeqPreset = {
 	id: number;
 	name: string;
@@ -54,7 +63,8 @@ export type PeqOp =
 	| { kind: 'revertToImported'; id: number }
 	| { kind: 'rename'; id: number; name: string }
 	| { kind: 'delete'; id: number }
-	| { kind: 'importAndSelect'; token: number; name: string };
+	| { kind: 'importAndSelect'; token: number; name: string }
+	| { kind: 'create'; name: string; curve: Curve };
 
 /** The same limits the backend enforces (`player::peq`). The UI checks first only to say so
  *  sooner; the backend is the one that refuses. */
@@ -111,6 +121,16 @@ export function withoutBand(c: Curve, id: number): Curve {
 
 export function withBand(c: Curve, id: number, patch: Partial<Omit<Band, 'id'>>): Curve {
 	return { ...c, bands: c.bands.map((b) => (b.id === id ? { ...b, ...patch } : b)) };
+}
+
+/** "HIFIMAN HE400se (oratory1990)", as AutoEQ results are named here and in their imports. */
+export function autoEqLabel(e: AutoEqEntry): string {
+	return e.rig ? `${e.name} (${e.source}, ${e.rig})` : `${e.name} (${e.source})`;
+}
+
+/** `base`, or `base (2)`, `base (3)`... whichever is not in `taken` (any case). */
+export function uniqueName(base: string, taken: string[]): string {
+	return importName(`${base}.txt`, taken);
 }
 
 /** A name for an import: the file name without `.txt`, made unique against `taken`. */
