@@ -1,6 +1,7 @@
 # Parametric EQ: test report
 
-**Date:** 2026-11-04, revised 2026-11-05 after the delivery review (see "Review fixes")
+**Date:** 2026-11-04, revised 2026-11-05 after the delivery review (see "Review fixes"), and
+2026-11-26 for the graphic EQ panel (see "Graphic EQ panel and AutoEQ")
 **Source:** fork of Limusic `v1.5.0-rc.2` (commit `d9f7dcf89510a2f6cb105bd8d9b2a5eed34eb2af`), branch `peq`.
 First written against `v1.4.0-rc.4`; see "Moved to 1.5.0-rc.1" and "Moved to 1.5.0-rc.2" at the end for what was re-run.
 **Where tests ran:** Linux x86_64 build container (Ubuntu), system libmpv 0.37 with FFmpeg 6.1,
@@ -20,7 +21,7 @@ listed as not run), **Not run**.
 | 5 | Preamp and headroom | Pass | Full-scale tones stay under the computed peak. Headroom warning suggests, never applies. |
 | 6 | EQ off equals the original path | Pass | Output samples are bit-identical whether the EQ was never used or switched on and then off. Other effects keep their place (test 7). |
 | 7 | Coexistence with tempo, pitch, reverb, normalization | Pass | `eq_keeps_its_place_while_other_effects_change` |
-| 8 | Live changes, 30-minute session | Partial | Changes apply without restart (tested through the player API). The 30-minute listening test needs a person and a Windows PC. |
+| 8 | Live changes, 30-minute session | Partial | Changes apply without restart (tested through the player API). Since 2026-11-26 value changes retune the running graph in place, measured through libmpv (`tune_retunes_a_running_graph_in_place`, `successive_retunes_land_on_the_last_curve`). The 30-minute listening test needs a person and a Windows PC. |
 | 9 | Persistence without the original file | Pass | `import_selects_and_keeps_an_untouched_copy`, `storage_round_trips_and_damage_falls_back_safely` |
 | 10 | Failure recovery | Pass | Player, with refusals injected per deck: a rejected graph keeps the last working chain; a refusal on the second deck after the first changed puts both back; if the old chain will not go back, both decks go to EQ off and other effects stay; if nothing can be installed, the state is marked unknown and the same EQ is reinstalled, not skipped, on the next request. App, with a scripted player: a failed save restores the old EQ, or reports EQ off, still-playing or unknown from the player's actual answers; a refused change keeps its message across track changes; an unknown state clears only after a confirmed reinstall. Damaged storage falls back to the last good copy with EQ off. Invalid operations change nothing. |
 | 11 | Portable completeness | Partial | Build script pins libmpv, the cipher snapshot, Rust, Node, pnpm and the Tauri CLI, and checks imports. MSVC and SDK are recorded and pinned after the first Windows build. The ZIP has not been built or checked on Windows yet. |
@@ -139,7 +140,10 @@ An independent review of the delivery found no unrelated changes and raised thes
 3. The deployment matrix from the plan: read-only app folder, paths with spaces and Unicode,
    WebView2 missing, 44.1/48 kHz mixed queue with crossfade, sleep/resume, output device change.
 4. The 30-minute listening session with live edits, seeks and at least 10 transitions.
-5. UI review at 900×620 and 1200×800, light and dark, 100% and 150% scaling, keyboard-only editing.
+5. UI review at 900×620 and 1200×800, light and dark, 100% and 150% scaling, keyboard-only editing,
+   in the real WebView2. The graph panel was only seen in Chromium with a mocked backend.
+7. Dragging a dot during playback on a real output device, listening for clicks or gaps, and
+   AutoEQ search and import on a Windows network.
 6. Sign-in, search, playlists, streaming, local files and media keys in the portable build.
 
 ## Moved to 1.5.0-rc.1 (2026-11-25)
@@ -176,5 +180,54 @@ change to the player crate, the Windows workflow or the import allow-list). No c
 | `cargo check -p limusic-app --features portable --all-targets` | builds |
 | `cargo fmt --all -- --check` | clean |
 | `pnpm check`, `pnpm test` (33/33), `pnpm build` plain and portable | pass |
+
+Still not run on Windows.
+
+## Graphic EQ panel and AutoEQ (2026-11-26)
+
+New: the EQ panel in the player bar (dots on a frequency graph, peak and shelf types, Q, gain,
+preamp), live auditions while dragging, AutoEQ search and import, and `.txt` export. See
+`docs/PEQ.md`, "The graph panel" and "Live changes".
+
+| Command | Result |
+|---|---|
+| `cargo test -p player --lib peq` | 33 passed (27 before) |
+| `cargo test -p player --lib` | 58 passed |
+| `cargo test -p limusic-app --lib -- peq autoeq` | 20 passed (12 before) |
+| `cargo test -p limusic-app --lib` | 361 passed, 1 failed (`dead_address_does_not_block_the_live_one`, the proxy issue above), 11 ignored |
+| `cargo clippy -p limusic-app -p player --all-targets` | no warnings in EQ code |
+| `cargo fmt --all -- --check` | clean |
+| `pnpm check` (ui) | 0 errors, 0 warnings |
+| `pnpm test` (ui) | 34/34 self-checks, including the new `eqgraph.check.ts` |
+| `pnpm build` (ui), plain and with `VITE_LIMUSIC_PORTABLE=1` | built |
+
+New tests:
+
+| Test | What it shows |
+|---|---|
+| `tune_retunes_a_running_graph_in_place` | Through libmpv: preamp and every band's frequency, gain and Q changed on a running deck with `af-command`. The deck's `af` still names the original graph (not rebuilt), the status counts it as heard, and the measured response is within 0.01 dB of the new curve. |
+| `successive_retunes_land_on_the_last_curve` | Through libmpv: three retunes in a row, with bands dragged through 0 dB and a band and the preamp returned to the values the graph was built with. Not rebuilt; the response matches the last curve within 0.01 dB. With the first version of the diff (against the built graph) it was 6 dB off, which is the bug this test was written for. |
+| `tune_falls_back_to_a_full_install_when_the_shape_changes` | A new band and a changed type rebuild the graph, and the response matches. |
+| `tune_on_a_cold_deck_only_updates_the_option` | A deck with no audio gets the new chain without a probe instance. |
+| `dsp::retune_sends_what_changed_since_the_last_one_and_refuses_new_shapes` | The exact `af-command`s: only changed values, values returning to the built graph, 0 dB for a band or preamp left out, all values for a band coming back, `None` for anything the graph lacks. |
+| `apo::write` round trip | An exported preset imports back to the same curve. |
+| App: audition and create (5) | An audition is heard without changing the document, and the commit at the end of the drag does not reinstall it. An audition of no curve puts the stored one back. Another preset, a stale revision or an invalid curve reaches nothing; a band above Nyquist or a switched-off EQ is not heard. A refused audition is reported like a refused change. `create` adds and selects a preset and refuses a name in use. |
+| App: AutoEQ (3) | Index parsing (names with brackets, sources with and without a rig) that drops links leaving the results folder, absolute URLs and queries; preset URLs that stay under the results folder; path checks that refuse `..`, `//`, `?`, `#` and encoded dot segments; search ranking. |
+| `eqgraph.check.ts` (ui) | The drawn curve's math: textbook points of each filter, the HE400se preset's peak and recommended preamp matching the backend's headroom figure (-0.64 dB at 20 Hz, -8.7 dB), scales, drag clamping and rounding, wheel and key steps, the log Q slider, the flat starting layout. |
+
+UI checks in Chromium with a mocked backend (synthetic data, not committed):
+
+- Dragging a dot: 10 auditions while moving, one `editCurve` on release. Three wheel notches
+  took Q from 1.2 to 1.68 with one save. Double-click added a band. Dragging the preamp knob works.
+- Dragging a dot away and back to where it started: no save, and the stored curve is put back on
+  the player. A save that fails: the stored curve is put back and the dot returns.
+- No preset: the first drag creates "Custom", switches the EQ on, auditions, and saves on release.
+- AutoEQ: search, preview, import and select.
+- 900×620 and 1200×1000, light and dark: no horizontal scrolling; the graph and the selected band
+  fit without scrolling at 900×620. No page errors.
+
+Two fixes came out of this review: the in-place retune diffed against the built graph instead of
+what it was running (`successive_retunes_land_on_the_last_curve`), and a centred dialog moved the graph under the pointer when a dot
+was first selected, so the panel is now anchored near the top.
 
 Still not run on Windows.

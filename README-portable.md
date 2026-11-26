@@ -51,8 +51,37 @@ scripts, skip it. The checks above cover the same ground by hand.
 
 ## Using the parametric EQ
 
-Open it from **Settings > Playback > Parametric EQ**, or from the **Parametric EQ…** button at the
-bottom of the **Tempo, Pitch & Reverb** dialog.
+The quickest way in is the **EQ** button in the player bar, next to Tempo, Pitch & Reverb. It
+lights up while an EQ preset is on. The same presets are also in **Settings > Playback > Parametric
+EQ**, and behind the **Parametric EQ…** button at the bottom of the **Tempo, Pitch & Reverb**
+dialog.
+
+### The graph
+
+The EQ panel draws the selected preset as dots on a graph, with the combined curve in bold.
+
+- **Drag a dot** left or right to change its frequency, and up or down to change its gain. You
+  hear the change while you drag, and it is saved when you let go.
+- **Scroll on a dot** to make it narrower (scroll up) or wider (scroll down). This is its Q.
+- **Double-click** an empty spot to add a band there. Select a dot and press **Delete** to remove
+  it. Arrow keys move a selected dot; hold Shift for bigger steps.
+- Below the graph, the selected band can be switched between **Peak**, **Low shelf** and **High
+  shelf**, and has a frequency field, a gain slider, a Q slider and field, an on/off switch and a
+  delete button.
+- The small knob on the left edge of the graph is the **preamp** (vol). If the curve boosts
+  anything, a green **recommended** level appears; **Use** sets the preamp to it.
+- Edits are saved to the selected preset as you make them. To keep a copy, type a new name and
+  choose **Save preset**. **Reset all** puts every band back to 0 dB. **Export .txt** saves the
+  preset as an Equalizer APO-style file.
+- With no preset yet, the graph starts flat. Moving the first dot creates a preset called
+  **Custom** and switches the EQ on.
+
+### AutoEQ
+
+Type your headphone model in the **AutoEQ** search box in the EQ panel. Results come from the
+AutoEQ project's collection of headphone corrections, with who measured each one. Pick one to see
+a preview, then choose **Import and select**. This needs an internet connection to
+raw.githubusercontent.com. The imported preset is yours to edit like any other.
 
 The EQ starts off and ships with no presets. The status line reads:
 
@@ -152,7 +181,7 @@ in the folders listed above.
 
 ## What differs from the official Limusic
 
-- The parametric EQ.
+- The parametric EQ, with the graph panel in the player bar and AutoEQ search.
 - No self-update, and a separate app ID (`com.limusic.peq.portable`) and data folders.
 - Last.fm scrobbling works only if whoever built the ZIP supplied Last.fm API keys (a
   `src-tauri\lastfm.keys` file, the same mechanism as upstream). Official releases get them from
@@ -174,6 +203,8 @@ in the folders listed above.
   see "If Windows blocks it" above.
 - **EQ status shows Error.** The reason is shown after "Error:". Playback continues without the
   EQ. Choose another preset or edit the filter the message names.
+- **AutoEQ search shows an error.** It needs to reach raw.githubusercontent.com. Check the
+  connection, or a firewall or proxy that blocks it. Importing a `.txt` file works offline.
 - **No sound.** Turn the EQ off. If sound comes back, check the preamp. Very low values such as
   -60 dB are close to silent.
 

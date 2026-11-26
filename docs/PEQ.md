@@ -1,8 +1,11 @@
 # Parametric EQ
 
 A user-editable parametric equalizer for everything Limusic plays. Presets are imported from
-Equalizer APO-style `.txt` files and can be edited, saved as new presets and reverted. The app ships
-no presets of its own.
+Equalizer APO-style `.txt` files or from AutoEQ, or drawn from scratch on a graph, and can be
+edited, saved as new presets, reverted and exported. The app ships no presets of its own.
+
+There are two views of the same preset library: the graph panel, one click from the player bar,
+and the Parametric EQ section in Settings. A change in either shows in the other.
 
 ## Where the code is
 
@@ -10,10 +13,13 @@ no presets of its own.
 |---|---|
 | Curve model, limits, validation | `crates/player/src/peq/mod.rs` |
 | APO importer | `crates/player/src/peq/apo.rs` |
-| FFmpeg filter graph, RBJ reference response, headroom | `crates/player/src/peq/dsp.rs` |
-| Applying the EQ to both decks, rollback | `crates/player/src/lib.rs` (`set_peq`, `peq_confirmed`, `sample_rate`) |
+| APO exporter | `crates/player/src/peq/apo.rs` (`write`) |
+| FFmpeg filter graph, RBJ reference response, headroom, live retune commands | `crates/player/src/peq/dsp.rs` |
+| Applying the EQ to both decks, rollback, live retune | `crates/player/src/lib.rs` (`set_peq`, `tune_peq`, `peq_confirmed`, `sample_rate`) |
 | Accuracy tests through libmpv | `crates/player/src/peq_tests.rs` |
-| Preset library, storage, status, IPC | `src-tauri/src/peq.rs`, commands in `src-tauri/src/commands.rs` |
+| Preset library, storage, status, auditions, IPC | `src-tauri/src/peq.rs`, commands in `src-tauri/src/commands.rs` |
+| AutoEQ index search and preset download | `src-tauri/src/autoeq.rs` |
+| Graph panel (player bar) | `ui/src/lib/components/EqPanel.svelte`; drawing and gesture math in `ui/src/lib/eqgraph.ts`, checked by `eqgraph.check.ts` |
 | Settings UI | `ui/src/lib/components/ParametricEqSettings.svelte`, helpers in `ui/src/lib/peq.ts` |
 | Portable build | `scripts/build-portable.ps1`, `scripts/verify-portable.ps1`, `build/portable-inputs.json` |
 
@@ -28,7 +34,7 @@ normalization gain (with its own limiter) → reverb → rubberband (tempo/pitch
 `@peq` is one labelled lavfi graph:
 
 ```
-volume=<preamp>dB:precision=double,
+volume@pre=<preamp>dB:precision=double,
 equalizer|lowshelf|highshelf@b<id>=f=<Hz>:t=q:w=<Q>:g=<dB>:r=f64, ...
 ```
 
@@ -42,6 +48,8 @@ equalizer|lowshelf|highshelf@b<id>=f=<Hz>:t=q:w=<Q>:g=<dB>:r=f64, ...
 - There is no limiter in the EQ. If the curve peaks above 0 dB, the UI shows the peak, where it is,
   and a suggested preamp, and applies it only when the user presses the button.
 - Both decks carry the same chain, so crossfades and gapless transitions keep the EQ.
+- Every filter is named (`volume@pre`, `equalizer@b3`) so a running graph can be retuned in place;
+  see "Live changes".
 
 ### Filter meaning
 
@@ -62,6 +70,73 @@ instead of being read as a point.
 A band at or above half of the current track's sample rate cannot be realized. When a track starts,
 the app checks the curve against `audio-params/samplerate`. If any enabled band is too high, the
 whole EQ is bypassed for that track and the status says so. It is never applied without that band.
+
+## The graph panel
+
+The EQ button in the player bar (next to Tempo, Pitch & Reverb) opens the panel. It lights up while
+an EQ preset is on. The panel shows the selected preset as dots on a 20 Hz to 20 kHz, ±24 dB
+graph, each band's own response faintly and the sum in bold, computed with the same RBJ formulas
+as `dsp.rs` (checked against the backend's headroom figure in `eqgraph.check.ts`).
+
+- Drag a dot: left and right is frequency, up and down is gain. Scroll on it, or PageUp/PageDown,
+  for Q (up narrows). Arrow keys move a focused dot (shift for bigger steps); Delete removes it.
+  Double-click empty space to add a peak there.
+- The selected band has a peak / low shelf / high shelf switch, a frequency field, a gain slider,
+  a Q slider on a log scale with a field, an on switch and a delete button. Dragging stays inside
+  the graph and Q 0.1 to 10; the frequency and Q fields take anything within the model's limits.
+- The knob in the left gutter is the preamp. "recommended" is the preamp that keeps the curve's
+  peak at 0 dB; **Use** applies it. Nothing applies it otherwise.
+- Presets: edits to the selected preset are saved as they are made. **Save preset** with a new
+  name saves a copy and selects it. Then **Delete preset** (asks once more),
+  **Reset all** (every band to 0 dB, kept where it is), **Export .txt**, **Import .txt**, a search
+  box and a chip per preset.
+- AutoEQ: search the AutoEQ project's index of headphone corrections, preview one, import it.
+- With no preset selected, the graph shows a flat starting layout (a low shelf, eight peaks an octave
+  apart, a high shelf, all at 0 dB). The first edit saves it as a preset called "Custom" and
+  switches the EQ on; an import from the panel switches it on too. Moving a dot in this panel
+  means wanting to hear it.
+
+## Live changes
+
+A gesture is heard while it happens and saved once when it ends:
+
+1. While a dot moves, the panel sends `audition_peq(id, curve, expectedRevision)` with at most one
+   call in flight. An audition changes what the player plays and nothing else: no save, no
+   revision, no event. It is refused for a stale revision or a newer-version document, and does
+   nothing unless the EQ is on with that preset selected, or when the curve cannot play on this
+   track (a band at or above Nyquist).
+2. When the gesture ends (pointer up; for the wheel and keys, 400 ms after the last step) the panel
+   commits `editCurve` as usual. What is heard is then what is stored.
+3. If that save is refused or fails, or the dot ended where it started, the panel sends
+   `audition_peq(id, null, ...)`, which puts the stored curve back on the player. An unsaved curve
+   never keeps playing.
+
+`Player::tune_peq` applies both auditions and commits. When the new chain has no filter the
+running graph lacks, it sends mpv `af-command peq <f|w|g|volume> <value> <filter>` for each value
+that differs from what the graph runs now, and the filters recompute their coefficients for the
+next sample: no gap, no click, and the rest of the chain is untouched. A band the chain leaves out
+(0 dB, off, deleted) or a 0 dB preamp is set to 0 dB in the running graph rather than removed. A
+new band, a changed type or a preamp the graph was built without needs a new graph, and
+`tune_peq` falls back to the full install of `set_peq` with the same rollback. A deck with no
+audio running gets the new option without a probe. After a retune a deck's `af` property still
+names the graph it was built from; `peq_confirmed` checks each deck against that.
+
+### AutoEQ
+
+`autoeq_search` downloads the AutoEQ results index (`INDEX.md` from raw.githubusercontent.com,
+at most 8 MB, cached for 6 hours) and ranks entries by prefix, then substring, then all words, at
+most 60. `preview_autoeq_import(path)` accepts only a path from that index (letters, digits and
+`%-_.~()!'*,+&=@$`; no empty, `.` or `..` segments, encoded or not), downloads
+`<path>/<name> ParametricEQ.txt` (at most 256 KB) and runs it through the same APO preview as a
+file, so the same parser, limits and two-step import apply. The preset keeps the URL it came from.
+Without network access to raw.githubusercontent.com, search shows an error and nothing else
+changes.
+
+### Export
+
+`export_peq_preset(id)` writes the working curve as APO text (`Preamp:` and one `Filter n: ON|OFF
+PK|LSC|HSC Fc … Hz Gain … dB Q …` line per band, keeping `PEQ` where the import used it) through a
+save dialog. Importing the file gives the same curve back (tested).
 
 ## Presets and storage
 
