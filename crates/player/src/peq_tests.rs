@@ -457,6 +457,65 @@ fn tune_retunes_a_running_graph_in_place() {
     assert_eq!(left, right);
 }
 
+/// A drag is many retunes in a row. A value that moves away and comes back to what the graph
+/// was built with must be sent again, and a band dragged through 0 dB (which the chain leaves out)
+/// must go silent in the running graph rather than force a rebuild.
+#[test]
+fn successive_retunes_land_on_the_last_curve() {
+    use crate::peq::{Band, FilterType};
+    let dir = tempfile::tempdir().unwrap();
+    let rate = 48_000;
+    let input = dir.path().join("impulse-steps.wav");
+    // Five seconds in, for the same reason as in `tune_retunes_a_running_graph_in_place`.
+    let at = rate as usize * 5;
+    float_wav(&input, rate, rate as usize * 8, |n| if n == at { IMPULSE as f32 } else { 0.0 });
+    let band =
+        |id, kind, freq, gain, q| Band { id, enabled: true, kind, freq, gain, q, source: None };
+    let curve = |preamp, g1, f2, g2, g3| Curve {
+        preamp,
+        bands: vec![
+            band(1, FilterType::Peaking, 1000.0, g1, 1.0),
+            band(2, FilterType::LowShelf, f2, g2, 0.71),
+            band(3, FilterType::HighShelf, 8000.0, g3, 0.71),
+        ],
+    };
+    let installed = curve(-4.0, 6.0, 105.0, 4.0, 2.0);
+    let steps = [
+        curve(-6.0, 3.0, 80.0, 1.5, 2.0),
+        curve(-6.0, 0.0, 80.0, 0.0, 2.5), // bands 1 and 2 through 0 dB
+        curve(0.0, 6.0, 105.0, 0.0, 2.5), // band 1 and the preamp back where they were built
+    ];
+    let last = steps.last().unwrap().clone();
+    let wanted = dsp::filter_chain(&last).unwrap();
+    let built = dsp::filter_chain(&installed).unwrap();
+    let mut after = None;
+    let (left, right) = render_live(
+        dir.path(),
+        &input,
+        rate,
+        |p| p.set_peq(Some(built.clone())).unwrap(),
+        |p| {
+            for step in &steps {
+                p.tune_peq(dsp::filter_chain(step)).unwrap();
+            }
+            after = Some((p.mpv().get_property::<String>("af").unwrap(), p.peq_confirmed(&wanted)));
+        },
+    );
+    let (af, confirmed) = after.unwrap();
+    assert!(af.contains(&built), "chain was rebuilt: {af}");
+    assert!(confirmed, "the retuned EQ should count as heard");
+    let worst = probe_freqs(&last)
+        .into_iter()
+        .chain([105.0, 80.0])
+        .map(|f| {
+            (measured_db(&left, rate as f64, f, IMPULSE) - dsp::response_db(&last, rate as f64, f))
+                .abs()
+        })
+        .fold(0.0, f64::max);
+    assert!(worst < 0.01, "response after the steps is {worst} dB off the last curve");
+    assert_eq!(left, right);
+}
+
 #[test]
 fn tune_falls_back_to_a_full_install_when_the_shape_changes() {
     use crate::peq::{Band, FilterType};

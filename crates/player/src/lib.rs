@@ -1036,14 +1036,16 @@ impl Player {
             return true;
         }
         let installed = self.decks.peq_installed.lock().unwrap().clone();
+        // What every deck's graph is running now: each successful call leaves them all on it,
+        // retuned or rebuilt, and a failed one is followed by a full install.
+        let running = af.peq.clone().unwrap_or_default();
         let wanted = AudioFilters { peq: Some(Arc::from(to)), ..af.clone() };
         let mut retuned = [false, false];
         for deck in 0..2 {
             let Some(mpv) = self.decks.mpv(deck) else { continue };
-            // Against what this deck was built from, not the last retune: the commands carry
-            // absolute values, so resending one is harmless and a deck that missed one catches up.
+            // Shaped by what this deck was built from, valued against what it runs now.
             let Some(commands) =
-                installed[deck].as_deref().and_then(|from| peq::dsp::retune(from, to))
+                installed[deck].as_deref().and_then(|from| peq::dsp::retune(from, &running, to))
             else {
                 return false;
             };
