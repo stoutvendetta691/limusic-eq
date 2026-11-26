@@ -2,11 +2,12 @@
 //! curve.
 //!
 //! The audio never passes through the webview (libmpv plays it), so the page cannot analyse it
-//! the way a browser extension does with Web Audio. Instead Windows hands us a copy of exactly
-//! what this process (and its children) is sending to the speakers: WASAPI process loopback, in
-//! `capture.rs`. Other programs' sound is not included. `analyzer.rs` turns those samples into
-//! levels at the panel's frequencies; this module runs both on a thread while the panel is open
-//! and sends the frames to the window that asked.
+//! the way a browser extension does with Web Audio. Instead Windows hands us a copy of what this
+//! process (and its children) is sending to the speakers, WASAPI process loopback, or, if that
+//! stays silent while Limusic plays, everything on the output device Limusic plays on
+//! (`capture.rs`). `analyzer.rs` turns those samples into levels at the panel's frequencies; this
+//! module runs both on a thread while the panel is open and sends the frames to the window that
+//! asked.
 //!
 //! Nothing here touches playback: capture is a read-only tap the audio engine provides, and it
 //! stops on its own when the panel stops asking for it.
@@ -33,8 +34,12 @@ const KEEPALIVE: Duration = Duration::from_secs(5);
 /// steps above [`FLOOR_DB`] (0 is the floor, 240 is 0 dBFS), so a frame is a short list of
 /// small numbers.
 #[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct Frame {
     pub levels: Vec<u8>,
+    /// Everything the output device plays, not only Limusic: Windows gave the process capture
+    /// nothing while Limusic was playing, so the capture moved to the device (see `capture.rs`).
+    pub whole_device: bool,
 }
 
 /// Log-spaced frequencies from `lo` to `hi`, `points + 1` of them: the same grid as the panel's
@@ -133,7 +138,7 @@ fn run(
         let mut last = Instant::now();
         let mut quiet = false;
         let every = Duration::from_secs_f64(1.0 / FPS);
-        capture::process_loopback(ready, &alive, |block| {
+        capture::capture(ready, &alive, |block| {
             let a = analyzer.get_or_insert_with(|| Analyzer::new(block.rate as f64, freqs, 3.0));
             match block.samples {
                 Some(samples) => a.push(samples, block.channels),
@@ -141,7 +146,7 @@ fn run(
             }
             if last.elapsed() >= every {
                 last = Instant::now();
-                let frame = a.frame();
+                let frame = Frame { whole_device: block.whole_device, ..a.frame() };
                 // Once everything has faded out, one last frame, then nothing until sound returns.
                 let silent = a.silent();
                 if !(silent && quiet) {

@@ -1,32 +1,43 @@
-//! A copy of what this process is playing, from Windows: WASAPI process loopback (Windows 10
-//! version 2004 and later). It captures the audio Limusic and its child processes send to the
-//! audio engine, after mpv's filters (so after the EQ), and nothing from other programs.
+//! What Limusic is playing, from Windows, after mpv's filters (so after the EQ).
 //!
-//! The capture asks for 16-bit stereo at 48 kHz and lets the engine convert to that, as
-//! Microsoft's application loopback sample does: a process loopback client has no mix format of
-//! its own to ask for.
+//! First choice: WASAPI process loopback (Windows 10 version 2004 and later), which captures only
+//! what Limusic and its child processes send to the audio engine. If that stays silent while
+//! Limusic's own audio session on some output device is audibly playing (Windows is not handing
+//! the app its own sound), the capture moves to that device's loopback: everything the device
+//! plays, Limusic included. Frames say which one they show.
+//!
+//! Both ask for 16-bit stereo at 48 kHz and let the engine convert to that, as Microsoft's
+//! application loopback sample does: a process loopback client has no mix format of its own.
+//!
+//! The capture logs what it receives (`spectrum:` lines in limusic.log), so a spectrum that stays
+//! flat can be told apart from one that gets no sound.
 
 use std::mem::ManuallyDrop;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use windows::core::{IUnknown, Interface, Ref, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, E_UNEXPECTED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
-    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+    eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-    IAudioCaptureClient, IAudioClient, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-    WAVEFORMATEX, WAVE_FORMAT_PCM,
+    DEVICE_STATE_ACTIVE, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, BLOB, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcessId, SetEvent, WaitForSingleObject,
 };
@@ -37,6 +48,10 @@ const CHANNELS: u16 = 2;
 /// How long to wait for the engine before counting the time as silence, in milliseconds. Short
 /// enough that the display keeps falling at its own pace when nothing is playing.
 const WAIT_MS: u32 = 20;
+/// How long the process capture may hear nothing before the app's own output is checked.
+const QUIET_BEFORE_CHECK: Duration = Duration::from_secs(2);
+/// Limusic's own session counts as playing above this peak (about -60 dBFS).
+const PLAYING_PEAK: f32 = 0.001;
 
 /// Some captured audio, or `frames` frames of nothing.
 pub struct Block<'a> {
@@ -45,11 +60,13 @@ pub struct Block<'a> {
     /// Interleaved, -1.0 to 1.0. `None` when the engine marked the packet silent.
     pub samples: Option<&'a [f32]>,
     pub frames: usize,
+    /// Everything the output device plays, not only Limusic (the process capture got nothing).
+    pub whole_device: bool,
 }
 
 /// Capture until `alive` says stop, handing each packet to `on_block`. `ready` gets one answer
 /// as soon as the capture is running or has failed to start.
-pub fn process_loopback(
+pub fn capture(
     ready: Sender<Result<(), String>>,
     alive: &impl Fn() -> bool,
     mut on_block: impl FnMut(Block),
@@ -62,7 +79,7 @@ pub fn process_loopback(
             return Err(message);
         }
     };
-    let stream = match unsafe { Stream::open() } {
+    let mut stream = match unsafe { Stream::open_process() } {
         Ok(stream) => {
             let _ = ready.send(Ok(()));
             stream
@@ -77,11 +94,103 @@ pub fn process_loopback(
             return Err(message);
         }
     };
-    let result = unsafe { stream.pump(alive, &mut on_block) };
-    unsafe {
-        let _ = stream.client.Stop();
+    tracing::info!("spectrum: capturing Limusic's own output (process loopback)");
+
+    let started = Instant::now();
+    let mut stats = Stats::default();
+    let mut heard = Instant::now();
+    let mut next_check = Instant::now();
+    let result = loop {
+        if !alive() {
+            break Ok(());
+        }
+        let sound = match unsafe {
+            stream.read(&mut |block| {
+                stats.count(&block);
+                on_block(block);
+            })
+        } {
+            Ok(sound) => sound,
+            Err(e) => break Err(e.message()),
+        };
+        if sound {
+            if !stats.heard {
+                stats.heard = true;
+                tracing::info!(
+                    "spectrum: hearing sound after {:.1} s ({})",
+                    started.elapsed().as_secs_f32(),
+                    stream.name()
+                );
+            }
+            heard = Instant::now();
+        }
+        // The process capture has heard nothing for a while: is Limusic playing anything?
+        if !stream.whole_device
+            && heard.elapsed() >= QUIET_BEFORE_CHECK
+            && Instant::now() >= next_check
+        {
+            next_check = Instant::now() + Duration::from_secs(1);
+            if let Some((device, peak)) = unsafe { own_output() } {
+                if peak > PLAYING_PEAK {
+                    tracing::warn!(
+                        "spectrum: Limusic is playing (peak {peak:.3}) but the process capture \
+                         hears nothing ({}); capturing the output device instead",
+                        stats.summary()
+                    );
+                    match unsafe { Stream::open_device(&device) } {
+                        Ok(s) => {
+                            stream = s;
+                            heard = Instant::now();
+                        }
+                        Err(e) => {
+                            tracing::warn!("spectrum: device capture failed: {}", e.message());
+                            next_check = Instant::now() + Duration::from_secs(30);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    tracing::info!(
+        "spectrum: stopped after {:.0} s ({}; {})",
+        started.elapsed().as_secs_f32(),
+        stream.name(),
+        stats.summary()
+    );
+    result
+}
+
+/// What the capture received, for the log.
+#[derive(Default)]
+struct Stats {
+    blocks: u64,
+    flagged_silent: u64,
+    with_sound: u64,
+    peak: f32,
+    heard: bool,
+}
+
+impl Stats {
+    fn count(&mut self, block: &Block) {
+        self.blocks += 1;
+        match block.samples {
+            None => self.flagged_silent += 1,
+            Some(samples) => {
+                let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                if peak > 0.0 {
+                    self.with_sound += 1;
+                }
+                self.peak = self.peak.max(peak);
+            }
+        }
     }
-    result.map_err(|e| e.message())
+
+    fn summary(&self) -> String {
+        format!(
+            "{} blocks, {} silent or empty, {} with sound, peak {:.3}",
+            self.blocks, self.flagged_silent, self.with_sound, self.peak
+        )
+    }
 }
 
 /// COM for this thread, for as long as the capture runs.
@@ -139,15 +248,72 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
     }
 }
 
+/// Where Limusic's own audio session is playing loudest right now: the output device and the
+/// session's peak (0 to 1). `None` when no session of this process is found.
+unsafe fn own_output() -> Option<(IMMDevice, f32)> {
+    unsafe {
+        let pid = GetCurrentProcessId();
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()?;
+        let mut best: Option<(IMMDevice, f32)> = None;
+        for i in 0..devices.GetCount().unwrap_or(0) {
+            let Ok(device) = devices.Item(i) else { continue };
+            let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+                continue;
+            };
+            let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
+            for j in 0..sessions.GetCount().unwrap_or(0) {
+                let Ok(session) = sessions.GetSession(j) else { continue };
+                let ours = session
+                    .cast::<IAudioSessionControl2>()
+                    .and_then(|s| s.GetProcessId())
+                    .is_ok_and(|p| p == pid);
+                if !ours {
+                    continue;
+                }
+                let Ok(peak) =
+                    session.cast::<IAudioMeterInformation>().and_then(|m| m.GetPeakValue())
+                else {
+                    continue;
+                };
+                if best.as_ref().is_none_or(|(_, p)| peak > *p) {
+                    best = Some((device.clone(), peak));
+                }
+            }
+        }
+        best
+    }
+}
+
 struct Stream {
     client: IAudioClient,
     capture: IAudioCaptureClient,
     /// Signalled by the engine when a packet is ready.
     packets: Event,
+    whole_device: bool,
+    samples: Vec<f32>,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
 }
 
 impl Stream {
-    unsafe fn open() -> windows::core::Result<Stream> {
+    fn name(&self) -> &'static str {
+        if self.whole_device {
+            "output device loopback"
+        } else {
+            "process loopback"
+        }
+    }
+
+    /// The process loopback of this process and its children.
+    unsafe fn open_process() -> windows::core::Result<Stream> {
         unsafe {
             let params = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
                 ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
@@ -202,7 +368,17 @@ impl Stream {
             activated.ok()?;
             let client: IAudioClient =
                 unknown.ok_or_else(|| windows::core::Error::from(E_UNEXPECTED))?.cast()?;
+            Self::start(client, false)
+        }
+    }
 
+    /// The loopback of an output device: everything it plays.
+    unsafe fn open_device(device: &IMMDevice) -> windows::core::Result<Stream> {
+        unsafe { Self::start(device.Activate::<IAudioClient>(CLSCTX_ALL, None)?, true) }
+    }
+
+    unsafe fn start(client: IAudioClient, whole_device: bool) -> windows::core::Result<Stream> {
+        unsafe {
             let block_align = CHANNELS * 2;
             let format = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -229,55 +405,59 @@ impl Stream {
             let packets = Event::new()?;
             client.SetEventHandle(packets.0)?;
             client.Start()?;
-            Ok(Stream { client, capture, packets })
+            Ok(Stream {
+                client,
+                capture,
+                packets,
+                whole_device,
+                samples: Vec::with_capacity(RATE as usize / 10 * CHANNELS as usize),
+            })
         }
     }
 
-    unsafe fn pump(
-        &self,
-        alive: &impl Fn() -> bool,
-        on_block: &mut impl FnMut(Block),
-    ) -> windows::core::Result<()> {
+    /// Wait for the engine (at most `WAIT_MS`), then hand over every packet it has, or a stretch
+    /// of silence if it had none. Returns whether any of it was sound (a sample other than 0).
+    unsafe fn read(&mut self, on_block: &mut impl FnMut(Block)) -> windows::core::Result<bool> {
         let channels = CHANNELS as usize;
-        let mut samples: Vec<f32> = Vec::with_capacity(RATE as usize / 10 * channels);
-        while alive() {
-            let woke = unsafe { WaitForSingleObject(self.packets.0, WAIT_MS) };
-            let mut got = false;
-            loop {
-                if unsafe { self.capture.GetNextPacketSize() }? == 0 {
-                    break;
-                }
-                let mut data = std::ptr::null_mut();
-                let mut frames = 0u32;
-                let mut flags = 0u32;
-                unsafe { self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }?;
-                let n = frames as usize;
-                let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null();
-                if !silent {
-                    let raw =
-                        unsafe { std::slice::from_raw_parts(data as *const i16, n * channels) };
-                    samples.clear();
-                    samples.extend(raw.iter().map(|&s| s as f32 / 32_768.0));
-                }
-                unsafe { self.capture.ReleaseBuffer(frames) }?;
-                got = true;
-                on_block(Block {
-                    rate: RATE,
-                    channels,
-                    samples: (!silent).then_some(&samples[..]),
-                    frames: n,
-                });
+        let woke = unsafe { WaitForSingleObject(self.packets.0, WAIT_MS) };
+        let mut got = false;
+        let mut sound = false;
+        loop {
+            if unsafe { self.capture.GetNextPacketSize() }? == 0 {
+                break;
             }
-            // Nothing came: Limusic is not playing anything, which the display shows as falling.
-            if !got && woke == WAIT_TIMEOUT {
-                on_block(Block {
-                    rate: RATE,
-                    channels,
-                    samples: None,
-                    frames: (RATE * WAIT_MS / 1000) as usize,
-                });
+            let mut data = std::ptr::null_mut();
+            let mut frames = 0u32;
+            let mut flags = 0u32;
+            unsafe { self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }?;
+            let n = frames as usize;
+            let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null();
+            if !silent {
+                let raw = unsafe { std::slice::from_raw_parts(data as *const i16, n * channels) };
+                sound |= raw.iter().any(|&s| s != 0);
+                self.samples.clear();
+                self.samples.extend(raw.iter().map(|&s| s as f32 / 32_768.0));
             }
+            unsafe { self.capture.ReleaseBuffer(frames) }?;
+            got = true;
+            on_block(Block {
+                rate: RATE,
+                channels,
+                samples: (!silent).then_some(&self.samples[..]),
+                frames: n,
+                whole_device: self.whole_device,
+            });
         }
-        Ok(())
+        // Nothing came: nothing is playing, which the display shows as falling.
+        if !got && woke == WAIT_TIMEOUT {
+            on_block(Block {
+                rate: RATE,
+                channels,
+                samples: None,
+                frames: (RATE * WAIT_MS / 1000) as usize,
+                whole_device: self.whole_device,
+            });
+        }
+        Ok(sound)
     }
 }

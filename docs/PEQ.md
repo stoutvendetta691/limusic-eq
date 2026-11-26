@@ -172,6 +172,12 @@ own scale (0 dBFS at the top of the plot, -90 dBFS at the bottom; a full-scale s
   `VAD\Process_Loopback`, Limusic's process tree, 16-bit stereo 48 kHz). Other programs' sound is
   not included. It is a read-only tap: playback is not touched, and a failure only hides the
   spectrum. It needs Windows 10 version 2004 or later; elsewhere the panel says so under the graph.
+- If the process capture hears nothing for 2 s while Limusic's own audio session is audibly
+  playing (its peak meter, found through each output device's session manager), the capture moves
+  to the loopback of the device that session plays on: everything that device plays. Frames then
+  carry `wholeDevice: true`, and the panel says so under the graph. The capture logs what it
+  receives (`spectrum:` lines in `limusic.log`: when it first hears sound, a switch to the device,
+  and a count of blocks, silent blocks and the peak when it stops).
 - `spectrum/analyzer.rs` keeps the latest samples (channels averaged) and computes three
   Blackman-Harris FFTs, as multi-resolution analysers do: about 340 ms below 160 Hz (16384 samples
   at 48 kHz, 2.9 Hz bins, so bass notes stay apart), 170 ms in the middle and 85 ms above 1.25 kHz

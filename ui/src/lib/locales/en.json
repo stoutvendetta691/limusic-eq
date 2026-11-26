@@ -1316,6 +1316,7 @@
 			"band_off": "off",
 			"spectrum": "Spectrum",
 			"spectrum_hint": "What is playing now, after the EQ, behind the curve",
+			"spectrum_device": "Windows did not share Limusic's own sound, so the spectrum shows everything playing on this output.",
 			"delete_preset": "Delete preset",
 			"reset_all": "Reset all",
 			"export": "Export .txt",

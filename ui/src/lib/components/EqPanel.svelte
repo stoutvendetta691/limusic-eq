@@ -471,6 +471,8 @@
 	let spectrumLevels = $state<number[] | null>(null);
 	/** Why there is no spectrum, when the system cannot provide one. */
 	let spectrumNote = $state<string | null>(null);
+	/** The spectrum shows the whole output device, not only Limusic. */
+	let spectrumWholeDevice = $state(false);
 	let latestLevels: number[] | null = null;
 	let spectrumRaf = 0;
 
@@ -490,9 +492,10 @@
 		}
 	}
 	/** Frames come at up to 60 a second; draw the latest once per screen frame. */
-	function spectrumFrame(levels: number[]) {
+	function spectrumFrame(frame: api.SpectrumFrame) {
 		if (!open || !showSpectrum) return;
-		latestLevels = levels;
+		latestLevels = frame.levels;
+		spectrumWholeDevice = frame.wholeDevice;
 		if (!spectrumRaf)
 			spectrumRaf = requestAnimationFrame(() => {
 				spectrumRaf = 0;
@@ -521,6 +524,7 @@
 			spectrumRaf = 0;
 			latestLevels = null;
 			spectrumLevels = null;
+			spectrumWholeDevice = false;
 		};
 	});
 	const spectrumLine = $derived.by(() => {
@@ -943,6 +947,8 @@
 			</div>
 			{#if showSpectrum && spectrumNote}
 				<p class="-mt-1.5 text-xs text-muted-foreground">{spectrumNote}</p>
+			{:else if showSpectrum && spectrumWholeDevice}
+				<p class="-mt-1.5 text-xs text-muted-foreground">{t('dialogs.eq.spectrum_device')}</p>
 			{/if}
 			<p class="-mt-1.5 hidden text-xs text-muted-foreground sm:block">{t('dialogs.eq.guide')}</p>
 

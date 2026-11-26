@@ -280,6 +280,13 @@ activation parameters (not allocated by COM) to `CoTaskMemFree` and corrupted th
 parameters are now never dropped, as in the `wasapi` crate; the completion callback also keeps
 its own reference to the event it signals. Type-checked and clippy-clean for Windows again.
 
+Second Windows run: no crash, but the spectrum did not move. Frames reach the window (checked in
+Tauri's event routing), so the likely cause is that Windows hands the process capture silence for
+the app's own sound. The capture now checks Limusic's own session meter when it hears nothing,
+moves to the loopback of the device Limusic plays on if the app is playing, says so in the panel,
+and logs what it receives. Type-checked and clippy-clean for Windows; the fallback note and a
+moving spectrum checked with mocked frames.
+
 Not run: the capture itself, which needs Windows 10 version 2004 or later. To check it there: open
 the EQ panel while a song plays; the spectrum should move with the music, change when a band is
 dragged, fall away when playback is paused, and not react to other programs' sound.

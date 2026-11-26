@@ -220,7 +220,7 @@ impl Analyzer {
             let k = if new > *level { 0.6 } else { 0.18 };
             *level += (new - *level) * k;
         }
-        Frame { levels: self.levels.iter().map(|&db| encode(db)).collect() }
+        Frame { levels: self.levels.iter().map(|&db| encode(db)).collect(), whole_device: false }
     }
 
     /// Whether every level has settled at the floor (nothing to draw until sound comes back).
