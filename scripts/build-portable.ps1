@@ -93,7 +93,8 @@ if ($toolDrift -and -not $AllowToolDrift) {
 foreach ($d in $toolDrift) { Write-Host "  WARNING: $d" -ForegroundColor Yellow }
 
 # Every DLL the shipped binaries import must be part of Windows itself. Same list as upstream's
-# windows-release.yml, plus the ones a Tauri/WebView2 exe imports.
+# windows-release.yml, plus the ones a Tauri/WebView2 exe imports, and mmdevapi.dll (the Windows
+# audio endpoint API, in System32 since Vista) for the EQ panel's spectrum capture.
 $SystemDlls = @($Inputs.systemDlls | ForEach-Object { $_.ToLowerInvariant() })
 function Assert-Imports($file, $allowExtra) {
     $imports = & dumpbin /dependents $file | Select-String -Pattern '^\s+(\S+\.dll)\s*$' |
