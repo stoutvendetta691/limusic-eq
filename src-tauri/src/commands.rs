@@ -279,6 +279,34 @@ pub async fn audition_peq(
     peq.audition(&app, id, curve, expected_revision).await
 }
 
+/// Start (or keep going) the EQ panel's spectrum for the calling window: `spectrum-frame` events
+/// with `points + 1` levels each. The panel calls this every couple of seconds while it is open;
+/// the capture stops on its own a few seconds after the calls stop. Errors say why there is no
+/// spectrum on this system.
+#[tauri::command]
+pub async fn spectrum_start(
+    app: AppHandle,
+    webview: tauri::Webview,
+    spectrum: State<'_, Arc<crate::spectrum::Spectrum>>,
+    points: usize,
+) -> Result<(), String> {
+    let spectrum = spectrum.inner().clone();
+    let label = webview.label().to_string();
+    tauri::async_runtime::spawn_blocking(move || spectrum.start(&app, label, points))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Stop the spectrum now (the panel closed). Off the main thread: it waits for a start in
+/// progress.
+#[tauri::command]
+pub async fn spectrum_stop(
+    spectrum: State<'_, Arc<crate::spectrum::Spectrum>>,
+) -> Result<(), String> {
+    let spectrum = spectrum.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || spectrum.stop()).await.map_err(|e| e.to_string())
+}
+
 /// Headphones in the AutoEQ index matching `query` (fetched once a session).
 #[tauri::command]
 pub async fn autoeq_search(

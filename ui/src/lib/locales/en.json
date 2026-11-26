@@ -1314,6 +1314,8 @@
 			"peak": "peak {db} at {hz}",
 			"gain_db": "Gain in dB",
 			"band_off": "off",
+			"spectrum": "Spectrum",
+			"spectrum_hint": "What is playing now, after the EQ, behind the curve",
 			"delete_preset": "Delete preset",
 			"reset_all": "Reset all",
 			"export": "Export .txt",

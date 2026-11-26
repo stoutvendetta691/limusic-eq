@@ -529,6 +529,16 @@ export const previewAutoEqImport = (path: string) => invoke<PeqPreview>('preview
 export const exportPeqPreset = (id: number) => invoke<boolean>('export_peq_preset', { id });
 export const onPeqState = (cb: (s: PeqSnapshot) => void) =>
 	listen<PeqSnapshot>('peq-state', (e) => cb(e.payload));
+/** Start, or keep going, the EQ panel's spectrum for this window: frames of `points + 1` levels.
+ *  Call it every couple of seconds while the spectrum shows; it stops a few seconds after the
+ *  calls do. Rejects with the reason when this system cannot provide one (it needs Windows 10
+ *  version 2004 or later). */
+export const spectrumStart = (points: number) => invoke<void>('spectrum_start', { points });
+export const spectrumStop = () => invoke<void>('spectrum_stop');
+/** The spectrum's frames: one level per frequency of `freqGrid(points)`, in half-decibel steps
+ *  above -120 dBFS (240 is a full-scale sine). */
+export const onSpectrumFrame = (cb: (levels: number[]) => void) =>
+	listen<{ levels: number[] }>('spectrum-frame', (e) => cb(e.payload.levels));
 export const getQueue = () => invoke<QueueState>('get_queue');
 /** A `limusicvideo://` URL for the track's music video, or null when there isn't one. `maxHeight`
  *  caps the picture at what the box on screen can actually show. The bytes are proxied through

@@ -39,6 +39,7 @@ mod peq;
 mod potoken;
 mod romanize;
 mod session;
+mod spectrum;
 mod spotify;
 mod state;
 mod stats;
@@ -1154,6 +1155,7 @@ pub fn run() {
             let peq = Arc::new(peq::Peq::new(db.clone()));
             app.manage(peq.clone());
             app.manage(Arc::new(autoeq::AutoEq::default()));
+            app.manage(Arc::new(spectrum::Spectrum::default()));
 
             app_state.set_auto_pause_enabled(
                 app_state.db.get_setting("auto_pause_other_audio").as_deref() == Some("true"),
@@ -1456,6 +1458,8 @@ pub fn run() {
             commands::autoeq_search,
             commands::preview_autoeq_import,
             commands::export_peq_preset,
+            commands::spectrum_start,
+            commands::spectrum_stop,
             commands::get_queue,
             commands::get_playback,
             commands::video_stream,

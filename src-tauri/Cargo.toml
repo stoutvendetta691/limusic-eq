@@ -81,6 +81,8 @@ zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
 csv = "1"
 strsim = "0.11"
 unicode-normalization = "0.1"
+# The EQ panel's spectrum (spectrum/mod.rs). Already in the tree through the karaoke crate.
+realfft = "3.5"
 
 [dev-dependencies]
 # Mock runtime for the IPC guard test (lib.rs `only_ui`).
@@ -92,7 +94,9 @@ tauri = { version = "2", features = ["test"] }
 objc2 = "0.6"
 
 # Taskbar thumbnail toolbar (#47). Same `windows` version tauri-runtime-wry already pulls in, so
-# `Window::hwnd()` hands us a matching HWND.
+# `Window::hwnd()` hands us a matching HWND. Media_Audio, Security, StructuredStorage, Threading
+# and Variant are for the spectrum's process loopback capture (spectrum/capture.rs), whose
+# completion handler needs windows-core (the version `windows` already uses) for `implement`.
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.61", features = [
   "Foundation",
@@ -100,10 +104,16 @@ windows = { version = "0.61", features = [
   "Media_Control",
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
+  "Win32_Media_Audio",
+  "Win32_Security",
   "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
+windows-core = "0.61"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The music video's GL surface under the webview (nativevideo.rs). Same version tauri pulls in.

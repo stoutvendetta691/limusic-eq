@@ -1,7 +1,8 @@
 # Parametric EQ: test report
 
 **Date:** 2026-11-04, revised 2026-11-05 after the delivery review (see "Review fixes"), and
-2026-11-26 for the graphic EQ panel (see "Graphic EQ panel and AutoEQ")
+2026-11-26 for the graphic EQ panel (see "Graphic EQ panel and AutoEQ") and the changes after
+trying it (see "Unsaved changes, total curve and spectrum")
 **Source:** fork of Limusic `v1.5.0-rc.2` (commit `d9f7dcf89510a2f6cb105bd8d9b2a5eed34eb2af`), branch `peq`.
 First written against `v1.4.0-rc.4`; see "Moved to 1.5.0-rc.1" and "Moved to 1.5.0-rc.2" at the end for what was re-run.
 **Where tests ran:** Linux x86_64 build container (Ubuntu), system libmpv 0.37 with FFmpeg 6.1,
@@ -187,7 +188,8 @@ Still not run on Windows.
 
 New: the EQ panel in the player bar (dots on a frequency graph, peak and shelf types, Q, gain,
 preamp), live auditions while dragging, AutoEQ search and import, and `.txt` export. See
-`docs/PEQ.md`, "The graph panel" and "Live changes".
+`docs/PEQ.md`, "The graph panel" and "Live retune". (The save-on-release described below was
+replaced the same day by unsaved changes; see the next section.)
 
 | Command | Result |
 |---|---|
@@ -229,5 +231,51 @@ UI checks in Chromium with a mocked backend (synthetic data, not committed):
 Two fixes came out of this review: the in-place retune diffed against the built graph instead of
 what it was running (`successive_retunes_land_on_the_last_curve`), and a centred dialog moved the graph under the pointer when a dot
 was first selected, so the panel is now anchored near the top.
+
+Still not run on Windows.
+
+## Unsaved changes, total curve and spectrum (2026-11-26)
+
+Six changes after trying the panel: a click no longer moves a dot; the total curve (preamp
+included, red above 0 dB) is drawn; the gain has a field like Q; edits are no longer saved as they
+are made but kept as unsaved changes with Save and Discard; hovering near a dot shows its values;
+and a live spectrum of what Limusic plays, after the EQ, is drawn behind the curve (Windows 10
+version 2004 and later). See `docs/PEQ.md`, "The graph panel", "Unsaved changes" and "Spectrum".
+
+| Command | Result |
+|---|---|
+| `cargo test -p player --lib` | 58 passed (player unchanged since) |
+| `cargo test -p limusic-app --lib -- peq autoeq spectrum` | 26 passed |
+| `cargo test -p limusic-app --lib` | 367 passed, 1 failed (`dead_address_does_not_block_the_live_one`, the proxy issue above), 11 ignored |
+| `cargo clippy -p limusic-app --all-targets` | no warnings in EQ or spectrum code |
+| Spectrum capture for `x86_64-pc-windows-msvc` | type-checked and clippy-clean in a separate crate with the same `windows` 0.61.3 (the whole app cannot be cross-checked from Linux: V8 and other native crates) |
+| `cargo fmt --all -- --check` | clean |
+| `pnpm check` (ui) | 0 errors, 0 warnings |
+| `pnpm test` (ui) | 34/34 self-checks |
+| `pnpm build` (ui), plain and with `VITE_LIMUSIC_PORTABLE=1` | built |
+
+New tests:
+
+| Test | What it shows |
+|---|---|
+| App: unsaved changes (`audition_edits_only_the_selected_preset_and_plays_only_what_can_play`, `a_draft_plays_across_tracks_until_saved_or_dropped`, and the audition tests above, updated) | An audition becomes the draft and is heard, the document and its revision unchanged; a curve equal to the stored one clears it; it keeps playing across a track change and EQ off/on and survives a rename; Save stores it; any other change drops it; a refused audition keeps the previous draft. |
+| Spectrum (`spectrum::analyzer`, 5) | A full-scale sine reads 0 dB (within 1 dB) at 31.5 Hz to 15 kHz and under -80 dB two octaves away; 40 and 60 Hz, and 4 and 4.24 kHz, read at their levels with a gap between; pink noise reads about level with the tilt; the display rises fast, falls slowly and settles; the frame encoding. |
+
+UI checks in Chromium with a mocked backend (synthetic data, not committed):
+
+- A click with a 2 px wobble, 4 px off the dot's centre: selected, no audition, no save.
+- A drag: 8 auditions, no save; the unsaved bar, " · unsaved" in the status and a mark on the
+  preset chip. Save: one `editCurve`. Another drag, then Discard: the dot goes back and the
+  stored curve is put back on the player.
+- A drag, then another preset: asked first; "Discard and switch" selects it.
+- Hovering 12 px from a dot shows its values. Typing +3.5 in the gain field sets the gain.
+- No preset: the first drag creates a flat "Custom", switches the EQ on and auditions.
+- Spectrum (frames from the mock): drawn behind the curves in light and dark; the switch hides it,
+  stops the capture and is remembered; where the system has no capture, the reason shows under
+  the graph. No page errors.
+
+Not run: the capture itself, which needs Windows 10 version 2004 or later. To check it there: open
+the EQ panel while a song plays; the spectrum should move with the music, change when a band is
+dragged, fall away when playback is paused, and not react to other programs' sound.
 
 Still not run on Windows.

@@ -58,23 +58,32 @@ dialog.
 
 ### The graph
 
-The EQ panel draws the selected preset as dots on a graph, with the combined curve in bold.
+The EQ panel draws the selected preset as dots on a graph. The bold line is the total curve, what
+you hear, including the preamp; it turns red where it goes above 0 dB, where loud music can clip.
 
-- **Drag a dot** left or right to change its frequency, and up or down to change its gain. You
-  hear the change while you drag, and it is saved when you let go.
+- **Drag a dot** left or right to change its frequency, and up or down to change its gain. Hold
+  **Shift** to move it in one direction only. You hear the change while you drag. A plain click
+  only selects a dot; it does not move it.
+- **Hover** over a dot, or near it, to see its type, frequency, gain and Q.
 - **Scroll on a dot** to make it narrower (scroll up) or wider (scroll down). This is its Q.
 - **Double-click** an empty spot to add a band there. Select a dot and press **Delete** to remove
   it. Arrow keys move a selected dot; hold Shift for bigger steps.
 - Below the graph, the selected band can be switched between **Peak**, **Low shelf** and **High
-  shelf**, and has a frequency field, a gain slider, a Q slider and field, an on/off switch and a
-  delete button.
+  shelf**, and has a frequency field, a gain slider and field, a Q slider and field, an on/off
+  switch and a delete button.
 - The small knob on the left edge of the graph is the **preamp** (vol). If the curve boosts
   anything, a green **recommended** level appears; **Use** sets the preamp to it.
-- Edits are saved to the selected preset as you make them. To keep a copy, type a new name and
-  choose **Save preset**. **Reset all** puts every band back to 0 dB. **Export .txt** saves the
-  preset as an Equalizer APO-style file.
+- Changes are not saved on their own. While you tweak, a bar under the graph says there are
+  unsaved changes (and the EQ button shows a small amber dot). **Save** keeps them in the preset;
+  **Discard** goes back to the saved version. Picking another preset asks first. Unsaved changes
+  keep playing across songs, but are lost when Limusic closes.
+- To keep a copy instead, type a new name and choose **Save as new**. **Reset all** puts every
+  band back to 0 dB. **Export .txt** saves the preset as an Equalizer APO-style file.
 - With no preset yet, the graph starts flat. Moving the first dot creates a preset called
   **Custom** and switches the EQ on.
+- **Spectrum** (the switch under the graph) shows what Limusic is playing, after the EQ, behind
+  the curve. It needs Windows 10 version 2004 or later, runs only while the panel is open, and
+  sees only Limusic's own sound.
 
 ### AutoEQ
 
