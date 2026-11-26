@@ -8,6 +8,7 @@
 
 use std::mem::ManuallyDrop;
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 use windows::core::{IUnknown, Interface, Ref, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, E_UNEXPECTED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -102,6 +103,11 @@ impl Drop for Com {
 /// A Win32 event, closed when dropped.
 struct Event(HANDLE);
 
+// SAFETY: an event handle may be waited on, signalled and closed from any thread; the activation
+// callback signals it from a Windows thread pool thread.
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
+
 impl Event {
     fn new() -> windows::core::Result<Event> {
         Ok(Event(unsafe { CreateEventW(None, false, false, None) }?))
@@ -117,10 +123,11 @@ impl Drop for Event {
 }
 
 /// Told by Windows when the activation has finished; wakes the thread waiting on it. Objects made
-/// with `implement` are agile, as this callback must be.
+/// with `implement` are agile, as this callback must be. It holds its own reference to the event,
+/// so a late call (after the wait gave up) never signals a closed handle.
 #[windows_core::implement(IActivateAudioInterfaceCompletionHandler)]
 struct Activated {
-    done: HANDLE,
+    done: Arc<Event>,
 }
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
@@ -128,7 +135,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
         &self,
         _operation: Ref<'_, IActivateAudioInterfaceAsyncOperation>,
     ) -> windows::core::Result<()> {
-        unsafe { SetEvent(self.done) }
+        unsafe { SetEvent(self.done.0) }
     }
 }
 
@@ -142,7 +149,7 @@ struct Stream {
 impl Stream {
     unsafe fn open() -> windows::core::Result<Stream> {
         unsafe {
-            let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            let params = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
                 ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
                 Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                     ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
@@ -150,8 +157,12 @@ impl Stream {
                         ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
                     },
                 },
-            };
-            let blob = PROPVARIANT {
+            });
+            // Never dropped: the `windows` crate gives PROPVARIANT a Drop that calls
+            // PropVariantClear, which would hand this blob (ours, not allocated by COM) to
+            // CoTaskMemFree and corrupt the heap. That crashed the app a few seconds after the
+            // panel opened.
+            let blob = ManuallyDrop::new(PROPVARIANT {
                 Anonymous: PROPVARIANT_0 {
                     Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
                         vt: VT_BLOB,
@@ -161,22 +172,25 @@ impl Stream {
                         Anonymous: PROPVARIANT_0_0_0 {
                             blob: BLOB {
                                 cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                                pBlobData: &params as *const _ as *mut u8,
+                                pBlobData: &*params as *const AUDIOCLIENT_ACTIVATION_PARAMS
+                                    as *mut u8,
                             },
                         },
                     }),
                 },
-            };
-            let done = Event::new()?;
+            });
+            let done = Arc::new(Event::new()?);
             let handler: IActivateAudioInterfaceCompletionHandler =
-                Activated { done: done.0 }.into();
+                Activated { done: done.clone() }.into();
             let operation = ActivateAudioInterfaceAsync(
                 VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
                 &IAudioClient::IID,
-                Some(&blob),
+                Some(&*blob as *const PROPVARIANT),
                 &handler,
             )?;
             if WaitForSingleObject(done.0, 5_000) != WAIT_OBJECT_0 {
+                // Windows may still be working on it, with the parameters: leave them be.
+                std::mem::forget(params);
                 return Err(windows::core::Error::new(
                     E_UNEXPECTED,
                     "the audio engine did not answer",

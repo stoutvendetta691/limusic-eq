@@ -274,6 +274,12 @@ UI checks in Chromium with a mocked backend (synthetic data, not committed):
   stops the capture and is remembered; where the system has no capture, the reason shows under
   the graph. No page errors.
 
+First Windows run (2026-11-26): the app crashed a few seconds after the panel opened. Cause: the
+`windows` crate gives `PROPVARIANT` a `Drop` that calls `PropVariantClear`, which handed the
+activation parameters (not allocated by COM) to `CoTaskMemFree` and corrupted the heap. The
+parameters are now never dropped, as in the `wasapi` crate; the completion callback also keeps
+its own reference to the event it signals. Type-checked and clippy-clean for Windows again.
+
 Not run: the capture itself, which needs Windows 10 version 2004 or later. To check it there: open
 the EQ panel while a song plays; the spectrum should move with the music, change when a band is
 dragged, fall away when playback is paused, and not react to other programs' sound.
