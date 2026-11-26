@@ -46,6 +46,8 @@ export type PeqSnapshot = {
 	headroom: Headroom | null;
 	detail: string | null;
 	recovery: string | null;
+	/** Unsaved edits of the selected preset from the EQ panel, heard instead of its stored curve. */
+	draft?: { id: number; curve: Curve } | null;
 };
 export type ImportIssue = { line: number; field?: string; message: string };
 export type PeqPreview = {

@@ -86,6 +86,12 @@ export function shortHz(f: number): string {
 
 export const signedDb = (g: number) => `${g > 0 ? '+' : ''}${g.toFixed(1)} dB`;
 
+/** "1.9 kHz", "2.95 kHz", "16 kHz", "105 Hz", "57.3 Hz": exact enough to read a value off. */
+export function longHz(f: number): string {
+	if (f >= 1000) return `${Math.round(f / 10) / 100} kHz`;
+	return `${f >= 100 ? Math.round(f) : Math.round(f * 10) / 10} Hz`;
+}
+
 // ---- Values from gestures, rounded to what a person can tell apart. ----
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));

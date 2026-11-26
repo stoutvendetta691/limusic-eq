@@ -49,8 +49,10 @@
 		dragTo,
 		flatCurve,
 		gOf,
+		longHz,
 		nudge,
 		pathOf,
+		peak,
 		plot,
 		qToSlider,
 		recommendedPreamp,
@@ -72,12 +74,16 @@
 	let failure = $state<string | null>(null);
 	let notice = $state<string | null>(null);
 	let busy = $state(false);
-	// Edits not yet saved: shown (and heard) at once, replaced by the saved curve after the commit.
-	let draft = $state<Curve | null>(null);
+	// The panel's copy of the unsaved edits: ahead of the backend's while an audition is on its
+	// way, and kept until they are saved, discarded or dropped elsewhere.
+	let local = $state<Curve | null>(null);
 	let selectedBand = $state<number | null>(null);
+	let hovered = $state<number | null>(null);
 	let presetQuery = $state('');
 	let nameInput = $state('');
 	let confirmDelete = $state(false);
+	// A preset chosen while there are unsaved edits: asked about before switching.
+	let switchTo = $state<number | null>(null);
 	let preview = $state<PeqPreview | null>(null);
 	let previewName = $state('');
 	let previewAuto = $state(false);
@@ -86,13 +92,20 @@
 	let fieldError = $state<string | null>(null);
 
 	const selected = $derived(snap?.presets.find((p) => p.id === snap?.selected) ?? null);
-	const curve = $derived(draft ?? selected?.working ?? flatCurve());
+	// Unsaved edits as the backend holds them: what plays, whether or not this panel made them.
+	const unsaved = $derived(snap?.draft && snap.draft.id === snap.selected ? snap.draft.curve : null);
+	const curve = $derived(local ?? unsaved ?? selected?.working ?? flatCurve());
+	const dirty = $derived(!!selected && !sameCurve(curve, selected.working));
 	const band = $derived(curve.bands.find((b) => b.id === selectedBand) ?? null);
 	const recommended = $derived(recommendedPreamp(curve));
+	const loudest = $derived(peak(curve));
 	const presets = $derived(
 		(snap?.presets ?? []).filter((p) => p.name.toLowerCase().includes(presetQuery.trim().toLowerCase()))
 	);
 	const editable = $derived(!!snap && !snap.recovery?.includes('newer version'));
+	const newName = $derived(
+		nameInput.trim() !== '' && (!selected || nameInput.trim().toLowerCase() !== selected.name.toLowerCase())
+	);
 
 	// Keep the name field on the selected preset's name when the selection changes.
 	let namedFor: number | null = null;
@@ -105,23 +118,31 @@
 		}
 	});
 
+	/** A new state from the backend. The panel's own edits stand while they are being sent;
+	 *  otherwise, edits the backend no longer holds (saved, discarded, or dropped by a change in
+	 *  Settings) are dropped here too. */
+	function took(s: PeqSnapshot) {
+		snap = s;
+		const sending = !!dragging || !!auditioning || auditionWanted;
+		if (!sending && (!s.draft || s.draft.id !== s.selected)) local = null;
+	}
+
 	let unlisten: (() => void) | undefined;
 	onMount(async () => {
-		unlisten = await api.onPeqState((s) => (snap = s));
+		unlisten = await api.onPeqState(took);
 		try {
-			snap = await api.getPeqState();
+			took(await api.getPeqState());
 		} catch (e) {
 			failure = String(e);
 		}
 	});
 	onDestroy(() => {
 		unlisten?.();
-		clearTimeout(commitTimer);
 		clearTimeout(searchTimer);
 	});
 	// A reopened panel shows the latest state, whatever Settings did meanwhile.
 	$effect(() => {
-		if (open) api.getPeqState().then((s) => (snap = s), () => {});
+		if (open) api.getPeqState().then(took, () => {});
 	});
 
 	// ---- Changes: one at a time, each against the revision the previous one produced. ----
@@ -146,14 +167,15 @@
 		return queue.then(() => done);
 	}
 
-	/** The preset edits go to. With none selected, the curve on screen becomes a new one, and the
-	 *  EQ is switched on: moving a dot in this panel means wanting to hear it. */
+	/** The preset edits go to. With none selected, the flat starting layout is saved as a new
+	 *  preset first (the baseline edits are compared with), and the EQ is switched on: moving a dot
+	 *  in this panel means wanting to hear it. */
 	let creating: Promise<number | null> | null = null;
-	function ensurePreset(start: Curve): Promise<number | null> {
+	function ensurePreset(): Promise<number | null> {
 		if (selected) return Promise.resolve(selected.id);
 		creating ??= (async () => {
 			const name = uniqueName(t('dialogs.eq.new_preset'), snap?.presets.map((p) => p.name) ?? []);
-			const made = await commit({ kind: 'create', name, curve: start });
+			const made = await commit({ kind: 'create', name, curve: flatCurve() });
 			if (made && snap && !snap.enabled) await commit({ kind: 'setEnabled', enabled: true });
 			creating = null;
 			return made ? (snap?.selected ?? null) : null;
@@ -161,24 +183,20 @@
 		return creating;
 	}
 
-	// ---- Live edits: heard while the gesture lasts, saved once when it ends. ----
+	// ---- Edits: heard at once, kept as unsaved edits until Save or Discard. ----
 
 	let auditionWanted = false;
 	let auditioning: Promise<void> | null = null;
-	// An unsaved curve may be playing: set when an audition goes out, cleared once the stored
-	// curve is playing again (saved, or put back).
-	let heard = false;
 	function audition() {
 		auditionWanted = true;
 		pump();
 	}
 	function pump() {
 		if (auditioning || !auditionWanted) return;
-		auditionWanted = false;
 		const id = selected?.id;
-		if (!snap || !draft || id == null || !snap.enabled) return;
-		const sent = $state.snapshot(draft) as Curve;
-		heard = true;
+		if (!snap || !local || id == null) return; // sent once the preset exists
+		auditionWanted = false;
+		const sent = $state.snapshot(local) as Curve;
 		auditioning = api
 			.auditionPeq(id, sent, snap.revision)
 			.catch((e) => {
@@ -190,46 +208,54 @@
 				setTimeout(pump, 16);
 			});
 	}
-
-	let commitTimer: ReturnType<typeof setTimeout> | undefined;
-	/** For the wheel and the keys, which have no "release": save once they pause. */
-	function commitSoon() {
-		clearTimeout(commitTimer);
-		commitTimer = setTimeout(endEdit, 400);
+	/** Until the last edit has reached the backend (or cannot be sent: no preset). */
+	async function settle() {
+		for (;;) {
+			if (auditioning) {
+				await auditioning;
+				continue;
+			}
+			if (auditionWanted) {
+				pump();
+				if (auditioning) continue;
+			}
+			return;
+		}
 	}
 
-	function edit(next: Curve, soon = false) {
-		draft = next;
+	function edit(next: Curve) {
+		local = next;
 		notice = null;
+		// Wanted before the preset exists, so a state arriving meanwhile does not drop the edit.
 		audition();
-		if (soon) commitSoon();
+		if (!selected) ensurePreset().then(pump);
 	}
 
-	async function endEdit() {
-		clearTimeout(commitTimer);
-		const next = draft;
-		if (!next) return;
+	function editBand(id: number, patch: Partial<Omit<Band, 'id'>>) {
+		edit(withBand(curve, id, patch));
+	}
+
+	async function saveChanges() {
+		if (!selected) return;
+		await settle();
+		const now = $state.snapshot(curve) as Curve;
+		if (await commit({ kind: 'editCurve', id: selected.id, curve: now })) {
+			local = null;
+			notice = t('dialogs.eq.saved', { name: selected.name });
+		}
+	}
+
+	async function discardChanges() {
+		const id = selected?.id;
+		if (id == null || !snap) return;
+		local = null;
 		auditionWanted = false;
-		if (auditioning) await auditioning;
-		const hadPreset = !!selected;
-		const id = await ensurePreset(next);
-		let saved = false;
-		if (id != null && hadPreset && selected && !sameCurve(next, selected.working)) {
-			saved = await commit({ kind: 'editCurve', id, curve: next });
+		await settle();
+		try {
+			await api.auditionPeq(id, null, snap.revision);
+		} catch (e) {
+			failure = String(e);
 		}
-		// A new gesture may have started while this one was saving: keep its draft.
-		if (dragging || draft !== next) return;
-		draft = null;
-		// What was not saved must not keep playing. That covers a refused or failed save, and a dot
-		// dragged back to where it was, whose last audition may have been a step away from it.
-		if (heard && !saved && snap?.selected != null) {
-			await api.auditionPeq(snap.selected, null, snap.revision).catch(() => {});
-		}
-		if (!dragging && draft === null) heard = false;
-	}
-
-	function editBand(id: number, patch: Partial<Omit<Band, 'id'>>, soon = false) {
-		edit(withBand(curve, id, patch), soon);
 	}
 
 	// ---- The graph. ----
@@ -241,43 +267,112 @@
 	const plotH = H - M.t - M.b;
 	const px = (x: number) => M.l + x * plotW;
 	const py = (y: number) => M.t + y * plotH;
+	const inView = (f: number, g: number): [number, number] => [
+		xOf(Math.min(VIEW.fMax, Math.max(VIEW.fMin, f))),
+		yOf(Math.min(VIEW.gMax, Math.max(VIEW.gMin, g)))
+	];
+	/** How far a press may move and still be a click (select) rather than a drag (move). */
+	const DRAG_FROM_PX = 4;
+	/** How close the pointer must be to a dot to show its values and pick it up. */
+	const NEAR_PX = 16;
 
 	let svg = $state<SVGSVGElement | null>(null);
-	let dragging = $state<{ id: number | 'preamp'; pointer: number } | null>(null);
+	type Drag = {
+		id: number | 'preamp';
+		pointer: number;
+		/** Where the press started, in client pixels. */
+		x0: number;
+		y0: number;
+		/** The press's offset from the dot's centre, in plot fractions, so the dot does not jump. */
+		dx: number;
+		dy: number;
+		/** The values at the press, kept on an axis the pointer has not moved along. */
+		f0: number;
+		g0: number;
+		moved: boolean;
+	};
+	let dragging = $state<Drag | null>(null);
 
 	function fractions(e: PointerEvent | MouseEvent): [number, number] {
 		const r = svg!.getBoundingClientRect();
 		return [(e.clientX - r.left - M.l) / plotW, (e.clientY - r.top - M.t) / plotH];
 	}
 
-	async function startDrag(e: PointerEvent, id: number | 'preamp') {
+	/** The dot nearest the pointer, within reach. */
+	function nearest(e: PointerEvent | MouseEvent): number | null {
+		const r = svg!.getBoundingClientRect();
+		const mx = e.clientX - r.left;
+		const my = e.clientY - r.top;
+		let best: number | null = null;
+		let reach = NEAR_PX;
+		for (const b of curve.bands) {
+			const [x, y] = inView(b.freq, b.gain);
+			const d = Math.hypot(px(x) - mx, py(y) - my);
+			if (d <= reach) {
+				best = b.id;
+				reach = d;
+			}
+		}
+		return best;
+	}
+
+	function startDrag(e: PointerEvent, id: number | 'preamp') {
 		if (!editable || e.button !== 0) return;
 		e.preventDefault();
 		e.stopPropagation();
-		(e.currentTarget as Element).setPointerCapture(e.pointerId);
-		dragging = { id, pointer: e.pointerId };
+		svg?.setPointerCapture(e.pointerId);
+		const [x, y] = fractions(e);
+		const b = id === 'preamp' ? null : curve.bands.find((b) => b.id === id);
+		if (id !== 'preamp' && !b) return;
+		const [bx, by] = b ? inView(b.freq, b.gain) : [x, inView(VIEW.fMin, curve.preamp)[1]];
+		dragging = {
+			id,
+			pointer: e.pointerId,
+			x0: e.clientX,
+			y0: e.clientY,
+			dx: x - bx,
+			dy: y - by,
+			f0: b?.freq ?? 0,
+			g0: b ? b.gain : curve.preamp,
+			moved: false
+		};
 		if (id !== 'preamp') selectedBand = id;
-		draft = $state.snapshot(curve) as Curve;
-		if (!selected) await ensurePreset(draft);
 	}
 
-	function moveDrag(e: PointerEvent) {
-		if (!dragging || e.pointerId !== dragging.pointer) return;
+	function pointerMove(e: PointerEvent) {
+		if (!dragging || e.pointerId !== dragging.pointer) {
+			if (e.pointerType !== 'touch') hovered = nearest(e);
+			return;
+		}
+		const d = dragging;
+		// A click that wobbles a pixel or two only selects.
+		if (!d.moved && Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < DRAG_FROM_PX) return;
+		d.moved = true;
 		const [x, y] = fractions(e);
-		if (dragging.id === 'preamp') {
-			const g = Math.round(Math.min(LIMITS.preamp[1], Math.max(VIEW.gMin, gOf(y))) * 10) / 10 || 0;
+		// Shift keeps one direction: whichever the pointer has moved along more.
+		const lockX = e.shiftKey && Math.abs(e.clientY - d.y0) > Math.abs(e.clientX - d.x0);
+		const lockY = e.shiftKey && !lockX;
+		const to = dragTo(x - d.dx, y - d.dy);
+		if (d.id === 'preamp') {
+			const g = Math.round(Math.min(LIMITS.preamp[1], Math.max(VIEW.gMin, gOf(y - d.dy))) * 10) / 10 || 0;
 			if (g !== curve.preamp) edit({ ...curve, preamp: g });
 			return;
 		}
-		const to = dragTo(x, y);
-		const b = curve.bands.find((b) => b.id === dragging!.id);
-		if (b && (b.freq !== to.freq || b.gain !== to.gain)) editBand(b.id, to);
+		const freq = lockX || e.clientX === d.x0 ? d.f0 : to.freq;
+		const gain = lockY || e.clientY === d.y0 ? d.g0 : to.gain;
+		const b = curve.bands.find((b) => b.id === d.id);
+		if (b && (b.freq !== freq || b.gain !== gain)) editBand(b.id, { freq, gain });
 	}
 
 	function stopDrag(e: PointerEvent) {
 		if (!dragging || e.pointerId !== dragging.pointer) return;
 		dragging = null;
-		endEdit();
+	}
+
+	/** A press near a dot, not on it, picks it up too. */
+	function pressNear(e: PointerEvent) {
+		const id = nearest(e);
+		if (id != null) startDrag(e, id);
 	}
 
 	function wheel(e: WheelEvent, b: Band) {
@@ -285,7 +380,12 @@
 		e.preventDefault();
 		selectedBand = b.id;
 		const q = wheelQ(b.q, e.deltaY);
-		if (q !== b.q) editBand(b.id, { q }, true);
+		if (q !== b.q) editBand(b.id, { q });
+	}
+
+	function graphWheel(e: WheelEvent) {
+		const b = curve.bands.find((b) => b.id === nearest(e));
+		if (b) wheel(e, b);
 	}
 
 	function dotKey(e: KeyboardEvent, b: Band) {
@@ -299,7 +399,7 @@
 		if (!patch) return;
 		e.preventDefault();
 		selectedBand = b.id;
-		editBand(b.id, patch, true);
+		editBand(b.id, patch);
 	}
 
 	function preampKey(e: KeyboardEvent) {
@@ -309,11 +409,11 @@
 		if (!d) return;
 		e.preventDefault();
 		const g = Math.round(Math.min(LIMITS.preamp[1], Math.max(LIMITS.preamp[0], curve.preamp + d)) * 10) / 10;
-		edit({ ...curve, preamp: g }, true);
+		edit({ ...curve, preamp: g });
 	}
 
-	async function addAt(e: MouseEvent) {
-		if (!editable) return;
+	function addAt(e: MouseEvent) {
+		if (!editable || nearest(e) != null) return;
 		const [x, y] = fractions(e);
 		if (x < 0 || x > 1 || y < 0 || y > 1) return;
 		const at = dragTo(x, y);
@@ -321,7 +421,6 @@
 		if (!made) return;
 		selectedBand = made.id;
 		edit(made.curve);
-		await endEdit();
 	}
 
 	function addBand() {
@@ -329,17 +428,19 @@
 		if (!made) return;
 		selectedBand = made.id;
 		edit(made.curve);
-		endEdit();
 	}
 
 	function removeBand(id: number) {
 		edit(withoutBand(curve, id));
 		if (selectedBand === id) selectedBand = null;
-		endEdit();
+		if (hovered === id) hovered = null;
 	}
 
-	// What is drawn: each band on its own, faint, and all of them together.
-	const total = $derived(pathOf(plot((f) => curveDb(curve, f)), plotW, plotH));
+	// What is drawn: each band on its own, faint, and the total response, preamp included, bold.
+	const totalPoints = $derived(plot((f) => curve.preamp + curveDb(curve, f)));
+	const total = $derived(pathOf(totalPoints, plotW, plotH));
+	const zeroY = $derived(yOf(0) * plotH);
+	const totalArea = $derived(`${total}L${plotW.toFixed(1)},${zeroY.toFixed(1)}L0,${zeroY.toFixed(1)}Z`);
 	const singles = $derived(
 		curve.bands
 			.filter((b) => b.enabled && b.gain !== 0)
@@ -347,6 +448,12 @@
 	);
 	const dotClass = (type: FilterType) =>
 		type === 'PK' ? 'text-sky-600 dark:text-sky-400' : 'text-orange-600 dark:text-orange-400';
+	/** "Peak · 1.9 kHz · +7.0 dB · Q 1.2" */
+	const bandText = (b: Band) =>
+		`${t(`dialogs.eq.type_${b.type}`)} · ${longHz(b.freq)} · ${signedDb(b.gain)} · Q ${b.q}${b.enabled ? '' : ` · ${t('dialogs.eq.band_off')}`}`;
+	const labelled = $derived(
+		curve.bands.filter((b) => b.id === selectedBand || b.id === hovered || b.id === dragging?.id)
+	);
 
 	// ---- Fields under the graph (typed values may use the backend's full limits). ----
 
@@ -364,10 +471,7 @@
 		}
 		delete typing[key];
 		const next = apply(r.value);
-		if (!sameCurve(next, curve)) {
-			edit(next);
-			endEdit();
-		}
+		if (!sameCurve(next, curve)) edit(next);
 	}
 	function fieldKeys(e: KeyboardEvent, commitIt: () => void, key: string) {
 		if (e.key === 'Enter') commitIt();
@@ -379,18 +483,42 @@
 
 	// ---- Presets. ----
 
+	/** Save: into the selected preset, or as a new one when a new name was typed. */
 	async function savePreset() {
 		const name = nameInput.trim();
 		if (!name) return;
-		if (selected && name.toLowerCase() === selected.name.toLowerCase()) {
-			notice = t('dialogs.eq.saved_auto');
+		if (selected && !newName) {
+			if (dirty) await saveChanges();
 			return;
 		}
+		await settle();
 		const now = $state.snapshot(curve) as Curve;
 		const ok = selected
 			? await commit({ kind: 'saveAs', from: selected.id, name, curve: now })
 			: await commit({ kind: 'create', name, curve: now });
-		if (ok) draft = null;
+		if (ok) {
+			local = null;
+			notice = t('dialogs.eq.saved', { name });
+		}
+	}
+
+	function choose(id: number) {
+		if (id === selected?.id) return;
+		if (dirty) {
+			switchTo = id;
+			return;
+		}
+		switchPreset(id);
+	}
+
+	async function switchPreset(id: number) {
+		switchTo = null;
+		local = null;
+		selectedBand = null;
+		hovered = null;
+		auditionWanted = false;
+		await settle();
+		await commit({ kind: 'select', id });
 	}
 
 	async function deletePreset() {
@@ -400,18 +528,20 @@
 			return;
 		}
 		confirmDelete = false;
+		local = null;
+		auditionWanted = false;
+		await settle();
 		await commit({ kind: 'delete', id: selected.id });
-		draft = null;
 		selectedBand = null;
 	}
 
 	function resetAll() {
 		edit(selected ? zeroed(curve) : flatCurve());
-		endEdit();
 	}
 
 	async function exportPreset() {
 		if (!selected) return;
+		await settle();
 		try {
 			if (await api.exportPeqPreset(selected.id)) notice = t('dialogs.eq.exported', { name: selected.name });
 		} catch (e) {
@@ -437,9 +567,11 @@
 
 	async function confirmImport() {
 		if (preview?.token == null) return;
+		local = null;
+		auditionWanted = false;
+		await settle();
 		if (await commit({ kind: 'importAndSelect', token: preview.token, name: previewName })) {
 			preview = null;
-			draft = null;
 			selectedBand = null;
 			// From this panel an import is to be heard right away.
 			if (snap && !snap.enabled) await commit({ kind: 'setEnabled', enabled: true });
@@ -518,7 +650,7 @@
 			<div class="flex shrink-0 items-center gap-3 pr-8">
 				{#if snap}
 					<span role="status" class="max-w-56 truncate text-xs font-medium {statusClass}" title={snap.detail ?? ''}>
-						{statusLine(snap.status)}
+						{statusLine(snap.status)}{dirty ? ` · ${t('dialogs.eq.unsaved')}` : ''}
 					</span>
 				{/if}
 				<Switch
@@ -547,14 +679,23 @@
 					bind:this={svg}
 					width={width}
 					height={H}
-					class="block touch-none select-none"
+					class="block touch-none select-none {hovered != null && !dragging ? 'cursor-grab' : ''} {dragging?.moved
+						? 'cursor-grabbing'
+						: ''}"
 					role="application"
 					aria-label={t('dialogs.eq.graph_label')}
-					onpointermove={moveDrag}
+					onpointerdown={pressNear}
+					onpointermove={pointerMove}
 					onpointerup={stopDrag}
 					onpointercancel={stopDrag}
+					onpointerleave={() => (hovered = null)}
+					onwheel={graphWheel}
 					ondblclick={addAt}
 				>
+					<defs>
+						<clipPath id="eq-over-zero"><rect x="0" y="-20" width={plotW} height={zeroY + 20} /></clipPath>
+						<clipPath id="eq-under-zero"><rect x="0" y={zeroY} width={plotW} height={plotH - zeroY + 20} /></clipPath>
+					</defs>
 					<!-- Grid and labels. -->
 					{#each GAIN_TICKS as g (g)}
 						<line
@@ -576,17 +717,37 @@
 					{/each}
 					<text x={4} y={M.t + 8} class="fill-muted-foreground text-[9px]">vol</text>
 
-					<g transform="translate({M.l},{M.t})">
-						<!-- Each band alone, then the sum. -->
+					<g transform="translate({M.l},{M.t})" class="pointer-events-none">
+						<!-- Each band alone, faint. -->
 						{#each singles as s (s.id)}
 							<path
 								d={s.d}
 								fill="none"
-								class="stroke-current {dotClass(s.type)} {s.id === selectedBand ? 'opacity-70' : 'opacity-30'}"
+								class="stroke-current {dotClass(s.type)} {s.id === selectedBand || s.id === hovered
+									? 'opacity-70'
+									: 'opacity-30'}"
 								stroke-width="1.25"
 							/>
 						{/each}
-						<path d={total} fill="none" class="stroke-current text-sky-500 dark:text-sky-300" stroke-width="2.5" />
+						<!-- The total, preamp included: what is heard. Above 0 dB it turns red, where loud
+						     passages can clip. -->
+						<path d={totalArea} class="fill-current text-foreground opacity-[0.06]" />
+						<path
+							d={total}
+							fill="none"
+							clip-path="url(#eq-under-zero)"
+							class="stroke-current text-foreground"
+							stroke-width="2.5"
+							stroke-linejoin="round"
+						/>
+						<path
+							d={total}
+							fill="none"
+							clip-path="url(#eq-over-zero)"
+							class="stroke-current text-red-600 dark:text-red-400"
+							stroke-width="2.5"
+							stroke-linejoin="round"
+						/>
 					</g>
 
 					<!-- Preamp: a knob in the left gutter on the same dB scale; the green tick is the
@@ -615,27 +776,21 @@
 						aria-valuetext={signedDb(curve.preamp)}
 						onpointerdown={(e) => startDrag(e, 'preamp')}
 						onkeydown={preampKey}
-					/>
+					>
+						<title>{t('dialogs.eq.preamp')}: {signedDb(curve.preamp)}</title>
+					</circle>
 
 					<!-- The dots. -->
 					{#each curve.bands as b (b.id)}
-						{@const cx = px(xOf(Math.min(VIEW.fMax, Math.max(VIEW.fMin, b.freq))))}
-						{@const cy = py(yOf(Math.min(VIEW.gMax, Math.max(VIEW.gMin, b.gain))))}
+						{@const [x, y] = inView(b.freq, b.gain)}
 						<g class={dotClass(b.type)}>
-							{#if b.id === selectedBand}
-								<text x={cx} y={cy - 12} text-anchor="middle" class="pointer-events-none fill-foreground text-[10px] font-medium tabular-nums">
-									{shortHz(b.freq)} · {signedDb(b.gain)} · Q {b.q}
-								</text>
-							{/if}
 							<circle
-								{cx}
-								{cy}
-								r={b.id === selectedBand ? 8 : 7}
+								cx={px(x)}
+								cy={py(y)}
+								r={b.id === selectedBand ? 8 : b.id === hovered ? 7.5 : 7}
 								class="cursor-grab stroke-current outline-none {b.id === selectedBand
 									? 'fill-current/25'
-									: 'fill-background/70'} {b.enabled ? '' : 'opacity-40'} {dragging?.id === b.id
-									? 'cursor-grabbing'
-									: ''} focus-visible:stroke-[3px]"
+									: 'fill-background/70'} {b.enabled ? '' : 'opacity-40'} focus-visible:stroke-[3px]"
 								stroke-width="2"
 								role="slider"
 								tabindex="0"
@@ -649,32 +804,46 @@
 								aria-valuemax={VIEW.gMax}
 								aria-valuenow={b.gain}
 								onpointerdown={(e) => startDrag(e, b.id)}
-								onwheel={(e) => wheel(e, b)}
 								onkeydown={(e) => dotKey(e, b)}
 								onfocus={() => (selectedBand = b.id)}
 								ondblclick={(e) => e.stopPropagation()}
 							/>
 						</g>
 					{/each}
+
+					<!-- Values over the selected, hovered or dragged dot, drawn last so no dot covers them. -->
+					{#each labelled as b (b.id)}
+						{@const [x, y] = inView(b.freq, b.gain)}
+						{@const above = py(y) > M.t + 22}
+						{@const anchor = px(x) < M.l + 90 ? 'start' : px(x) > M.l + plotW - 90 ? 'end' : 'middle'}
+						<text
+							x={px(x) + (anchor === 'start' ? -6 : anchor === 'end' ? 6 : 0)}
+							y={above ? py(y) - 14 : py(y) + 24}
+							text-anchor={anchor}
+							class="pointer-events-none fill-foreground stroke-background text-[11px] font-medium tabular-nums [paint-order:stroke]"
+							stroke-width="3"
+							stroke-linejoin="round"
+						>
+							{bandText(b)}
+						</text>
+					{/each}
 				</svg>
 			</div>
 
 			<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
 				<span class="tabular-nums">{t('dialogs.eq.vol', { db: signedDb(curve.preamp) })}</span>
+				<span class="text-muted-foreground">·</span>
+				<span class="tabular-nums {loudest.db + curve.preamp > 0 ? 'text-red-600 dark:text-red-400' : 'text-muted-foreground'}">
+					{t('dialogs.eq.peak', { db: signedDb(loudest.db + curve.preamp), hz: longHz(loudest.hz) })}
+				</span>
 				{#if recommended < 0}
 					<span class="text-muted-foreground">·</span>
 					<span class="text-emerald-700 tabular-nums dark:text-emerald-400">
 						{t('dialogs.eq.recommended', { db: signedDb(recommended) })}
 					</span>
 					{#if curve.preamp > recommended}
-						<Button
-							size="xs"
-							variant="ghost"
-							disabled={!editable}
-							onclick={() => {
-								edit({ ...curve, preamp: recommended });
-								endEdit();
-							}}>{t('dialogs.eq.use_recommended', { db: signedDb(recommended) })}</Button
+						<Button size="xs" variant="ghost" disabled={!editable} onclick={() => edit({ ...curve, preamp: recommended })}
+							>{t('dialogs.eq.use_recommended', { db: signedDb(recommended) })}</Button
 						>
 					{/if}
 				{/if}
@@ -695,10 +864,9 @@
 									class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors {band.type === ty
 										? 'bg-background shadow-sm'
 										: 'text-muted-foreground hover:text-foreground'}"
-									onclick={() => {
-										editBand(band.id, { type: ty, q: ty === 'PK' ? band.q : band.type === 'PK' ? 0.71 : band.q });
-										endEdit();
-									}}>{t(`dialogs.eq.type_${ty}`)}</button
+									onclick={() =>
+										editBand(band.id, { type: ty, q: ty === 'PK' ? band.q : band.type === 'PK' ? 0.71 : band.q })}
+									>{t(`dialogs.eq.type_${ty}`)}</button
 								>
 							{/each}
 						</div>
@@ -720,10 +888,7 @@
 								aria-label={t('dialogs.eq.band_on')}
 								checked={band.enabled}
 								disabled={!editable}
-								onCheckedChange={(on) => {
-									editBand(band.id, { enabled: on });
-									endEdit();
-								}}
+								onCheckedChange={(on) => editBand(band.id, { enabled: on })}
 							/>
 							<Button
 								size="icon-sm"
@@ -748,10 +913,20 @@
 								style="--pct:{((Math.min(VIEW.gMax, Math.max(VIEW.gMin, band.gain)) - VIEW.gMin) / (VIEW.gMax - VIEW.gMin)) * 100}%"
 								value={band.gain}
 								disabled={!editable}
+								aria-label={t('dialogs.eq.gain')}
 								oninput={(e) => editBand(band.id, { gain: Number((e.target as HTMLInputElement).value) })}
-								onchange={endEdit}
 							/>
-							<span class="w-16 text-end tabular-nums">{signedDb(band.gain)}</span>
+							<Input
+								class="h-7 w-16 text-xs tabular-nums"
+								value={typing.gain ?? String(band.gain)}
+								disabled={!editable}
+								aria-label={t('dialogs.eq.gain_db')}
+								oninput={(e) => typed('gain', (e.target as HTMLInputElement).value)}
+								onblur={() => commitTyped('gain', 'gain', (v) => withBand(curve, band.id, { gain: v }))}
+								onkeydown={(e) =>
+									fieldKeys(e, () => commitTyped('gain', 'gain', (v) => withBand(curve, band.id, { gain: v })), 'gain')}
+							/>
+							<span class="text-muted-foreground">dB</span>
 						</label>
 						<label class="flex items-center gap-2 text-xs" title={t('dialogs.eq.q_hint')}>
 							<span class="text-muted-foreground">{t('dialogs.eq.q')}</span>
@@ -764,14 +939,15 @@
 								style="--pct:{qToSlider(band.q) / 10}%"
 								value={qToSlider(band.q)}
 								disabled={!editable}
+								aria-label={t('dialogs.eq.q')}
 								aria-valuetext={String(band.q)}
 								oninput={(e) => editBand(band.id, { q: sliderToQ(Number((e.target as HTMLInputElement).value)) })}
-								onchange={endEdit}
 							/>
 							<Input
 								class="h-7 w-16 text-xs tabular-nums"
 								value={typing.q ?? String(band.q)}
 								disabled={!editable}
+								aria-label={t('dialogs.eq.q')}
 								oninput={(e) => typed('q', (e.target as HTMLInputElement).value)}
 								onblur={() => commitTyped('q', 'q', (v) => withBand(curve, band.id, { q: v }))}
 								onkeydown={(e) => fieldKeys(e, () => commitTyped('q', 'q', (v) => withBand(curve, band.id, { q: v })), 'q')}
@@ -790,6 +966,42 @@
 				{/if}
 			</div>
 
+			<!-- Unsaved edits: heard already, kept in the preset only by Save. -->
+			{#if dirty && selected}
+				<div
+					class="flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-xs"
+					role="status"
+				>
+					<span class="min-w-48 flex-1">
+						{switchTo != null
+							? t('dialogs.eq.switch_prompt', { name: selected.name })
+							: t('dialogs.eq.unsaved_hint', { name: selected.name })}
+					</span>
+					<div class="flex shrink-0 items-center gap-2">
+						{#if switchTo != null}
+							<Button
+								size="xs"
+								disabled={busy}
+								onclick={async () => {
+									const id = switchTo;
+									await saveChanges();
+									if (id != null && !dirty) switchPreset(id);
+								}}>{t('dialogs.eq.save_and_switch')}</Button
+							>
+							<Button size="xs" variant="ghost" disabled={busy} onclick={() => switchTo != null && switchPreset(switchTo)}
+								>{t('dialogs.eq.discard_and_switch')}</Button
+							>
+							<Button size="xs" variant="ghost" onclick={() => (switchTo = null)}>{t('dialogs.eq.cancel')}</Button>
+						{:else}
+							<Button size="xs" disabled={busy || !editable} onclick={saveChanges}>{t('dialogs.eq.save')}</Button>
+							<Button size="xs" variant="ghost" disabled={busy || !editable} onclick={discardChanges}
+								>{t('dialogs.eq.discard')}</Button
+							>
+						{/if}
+					</div>
+				</div>
+			{/if}
+
 			<!-- Presets. -->
 			<div class="flex flex-wrap items-center gap-2">
 				<Input
@@ -800,8 +1012,15 @@
 					bind:value={nameInput}
 					onkeydown={(e) => e.key === 'Enter' && savePreset()}
 				/>
-				<Button size="sm" variant="secondary" disabled={busy || !editable || !nameInput.trim()} onclick={savePreset}>
-					<HugeiconsIcon icon={FloppyDiskIcon} class="h-4 w-4" />{t('dialogs.eq.save_preset')}
+				<Button
+					size="sm"
+					variant="secondary"
+					disabled={busy || !editable || !nameInput.trim() || (!newName && !dirty)}
+					onclick={savePreset}
+				>
+					<HugeiconsIcon icon={FloppyDiskIcon} class="h-4 w-4" />{newName && selected
+						? t('dialogs.eq.save_as_new')
+						: t('dialogs.eq.save')}
 				</Button>
 				<Button
 					size="sm"
@@ -846,11 +1065,8 @@
 							class="rounded-full border px-3 py-1 text-xs transition-colors {p.id === snap?.selected
 								? 'border-sky-500 bg-sky-500/15 text-foreground'
 								: 'border-sky-500/40 text-sky-700 hover:bg-sky-500/10 dark:text-sky-300'}"
-							onclick={() => {
-								draft = null;
-								selectedBand = null;
-								commit({ kind: 'select', id: p.id });
-							}}>{p.name}</button
+							onclick={() => choose(p.id)}
+							>{p.name}{p.id === snap?.selected && dirty ? ' •' : ''}</button
 						>
 					{/each}
 				</div>
@@ -911,6 +1127,11 @@
 						</Button>
 					</div>
 					{#if preview.curve}
+						{#if dirty && selected}
+							<p class="mt-1 text-amber-700 dark:text-amber-400">
+								{t('dialogs.eq.import_discards', { name: selected.name })}
+							</p>
+						{/if}
 						<p class="mt-1 text-muted-foreground">
 							{t('dialogs.eq.preview_summary', {
 								bands: preview.curve.bands.length,

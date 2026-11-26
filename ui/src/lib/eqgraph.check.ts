@@ -1,6 +1,6 @@
 // Run: node --experimental-strip-types ui/src/lib/eqgraph.check.ts
 import {
-	VIEW, bandDb, curveDb, dragTo, fOf, flatCurve, gOf, nudge, peak, qToSlider, recommendedPreamp,
+	VIEW, bandDb, curveDb, dragTo, fOf, flatCurve, gOf, longHz, nudge, peak, qToSlider, recommendedPreamp,
 	shortHz, sliderToQ, wheelQ, withBandAt, xOf, yOf, zeroed
 } from './eqgraph.ts';
 import type { Band, Curve } from './peq.ts';
@@ -72,4 +72,5 @@ ok(added?.id === 11 && added.curve.bands.length === 11 && flat.bands.length === 
 ok(withBandAt(flat, 3000, 4, 10) === null, 'No band past the limit');
 
 ok(shortHz(20) === '20' && shortHz(57.34) === '57.3' && shortHz(1250) === '1.3k' && shortHz(16000) === '16k', 'Short labels');
+ok(longHz(1900) === '1.9 kHz' && longHz(2950) === '2.95 kHz' && longHz(16000) === '16 kHz' && longHz(105) === '105 Hz' && longHz(57.34) === '57.3 Hz', 'Long labels');
 console.log('ok');

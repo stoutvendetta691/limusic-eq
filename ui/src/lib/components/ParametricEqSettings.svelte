@@ -156,6 +156,9 @@
 		{#if snap.recovery}
 			<p class="rounded-lg bg-muted/60 px-3 py-2 text-xs text-muted-foreground">{snap.recovery}</p>
 		{/if}
+		{#if snap.draft && snap.draft.id === snap.selected}
+			<p class="rounded-lg border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-xs">{t('settings.peq.unsaved_panel')}</p>
+		{/if}
 	{/if}
 	{#if failure}
 		<p class="text-xs text-destructive" role="alert">{failure}</p>

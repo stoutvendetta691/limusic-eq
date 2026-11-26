@@ -136,11 +136,37 @@ impl Doc {
 
     /// The `@peq` entry this document asks for, or `None` for no EQ.
     pub fn desired_chain(&self) -> Option<String> {
+        self.playing_chain(None)
+    }
+
+    /// The curve to be heard: the selected preset's unsaved `draft` if there is one, else its
+    /// working curve.
+    fn playing<'a>(&'a self, draft: Option<&'a Draft>) -> Option<&'a Curve> {
+        let p = self.selected_preset()?;
+        Some(match draft {
+            Some(d) if d.id == p.id => &d.curve,
+            _ => &p.working,
+        })
+    }
+
+    /// [`Self::desired_chain`] with the selected preset's unsaved `draft` in place of its curve.
+    fn playing_chain(&self, draft: Option<&Draft>) -> Option<String> {
         if !self.enabled {
             return None;
         }
-        self.selected_preset().and_then(|p| dsp::filter_chain(&p.working))
+        self.playing(draft).and_then(dsp::filter_chain)
     }
+}
+
+/// Edits made in the EQ panel and not saved yet. They are heard and survive track changes and
+/// switching the EQ off and on, but are never written to disk: saving is an `EditCurve` (or
+/// `SaveAs`) of this curve, discarding is an audition of no curve, and any other change to the
+/// presets drops them.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Draft {
+    pub id: u32,
+    pub curve: Curve,
 }
 
 /// One user action. Each is applied whole or not at all.
@@ -312,6 +338,8 @@ pub struct Snapshot {
     pub detail: Option<String>,
     /// Set when the stored settings could not be used; editing is refused until the user resets.
     pub recovery: Option<String>,
+    /// Unsaved edits of the selected preset that are being heard instead of its stored curve.
+    pub draft: Option<Draft>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -339,6 +367,8 @@ struct Inner {
     hold: bool,
     pending: HashMap<u64, Imported>,
     next_token: u64,
+    /// See [`Draft`].
+    draft: Option<Draft>,
 }
 
 pub struct Peq {
@@ -407,6 +437,7 @@ impl Peq {
                 hold: false,
                 pending: HashMap::new(),
                 next_token: 1,
+                draft: None,
             }),
         }
     }
@@ -418,6 +449,7 @@ impl Peq {
             headroom: inner.doc.selected_preset().map(|p| dsp::headroom(&p.working)),
             detail: inner.detail.clone(),
             recovery: inner.recovery.clone(),
+            draft: inner.draft.clone(),
         }
     }
 
@@ -508,11 +540,12 @@ impl Peq {
         }
     }
 
-    /// Let the selected preset be heard as `curve` while it is being edited (a band dragged in
-    /// the EQ panel), without saving anything or bumping the revision. Value-only changes are
-    /// retuned in place by the player, so this can run many times a second. The edit is kept by
-    /// a [`Self::commit`] of the same curve when the drag ends; `None` instead puts back what is
-    /// stored. Nothing is emitted, so a drag does not flood other windows.
+    /// Let the selected preset be heard as `curve`, an unsaved edit from the EQ panel (see
+    /// [`Draft`]), without saving anything or bumping the revision. Value-only changes are
+    /// retuned in place by the player, so this can run many times a second while a dot is
+    /// dragged. `None` discards the edit and puts back what is stored. The state is emitted only
+    /// when what other windows show changes (edits appear or go, the status), so a drag does not
+    /// flood them.
     pub async fn audition(
         &self,
         app: &AppHandle,
@@ -523,17 +556,19 @@ impl Peq {
         let state = app.state::<Arc<AppState>>();
         let mut inner = self.inner.lock().await;
         let result = audition_with(&mut inner, &state.player, id, curve, expected);
-        if result.is_err() {
+        if !matches!(result, Ok(false)) {
             Self::emit(app, &Self::snapshot(&inner));
         }
-        result
+        result.map(|_| ())
     }
 
-    /// The APO text of a preset's working curve, for Export.
+    /// The APO text of a preset's working curve, or of its unsaved edits, for Export.
     pub async fn export_text(&self, id: u32) -> Result<(String, String), String> {
         let inner = self.inner.lock().await;
         let p = inner.doc.preset(id)?;
-        Ok((p.name.clone(), apo::write(&p.working)))
+        // What the panel shows and what is heard: unsaved edits included.
+        let curve = inner.draft.as_ref().filter(|d| d.id == id).map_or(&p.working, |d| &d.curve);
+        Ok((p.name.clone(), apo::write(curve)))
     }
 
     /// A new file is playing (or the same one started over): check the EQ can run at its rate,
@@ -626,14 +661,18 @@ fn commit_with(
         Op::ImportAndSelect { token, .. } => Some(*token),
         _ => None,
     };
+    // Unsaved edits outlive switching the EQ off and on, and a rename. Saving them is an edit of
+    // that preset, and anything else that changes the presets would leave them meaningless.
+    let keeps_draft = matches!(op, Op::SetEnabled { .. } | Op::Rename { .. });
     let next = match apply_op(&inner.doc, op, &inner.pending) {
         Ok(next) => next,
         Err(e) => return (Err(e), false),
     };
-    let chain = next.desired_chain();
+    let draft = inner.draft.clone().filter(|d| keeps_draft && next.selected == Some(d.id));
+    let chain = next.playing_chain(draft.as_ref());
     let previous_chain = inner.applied.clone();
     let rate_problem = chain.as_ref().and(engine.sample_rate()).and_then(|rate| {
-        next.selected_preset().map(|p| (rate, p.working.bands_at_or_above_nyquist(rate)))
+        next.playing(draft.as_ref()).map(|c| (rate, c.bands_at_or_above_nyquist(rate)))
     });
     // A band the current track cannot play: store the change, but keep the EQ out of this
     // track rather than letting FFmpeg drop that band without a word.
@@ -686,6 +725,7 @@ fn commit_with(
         };
     }
     inner.doc = next;
+    inner.draft = draft;
     inner.applied = wanted;
     inner.bypassed = bypass;
     inner.recovery = None;
@@ -706,53 +746,69 @@ fn commit_with(
     (Ok(Peq::snapshot(inner)), true)
 }
 
-/// The body of [`Peq::audition`].
+/// The body of [`Peq::audition`]. Returns whether the state shown changed (the status, or
+/// whether there are unsaved edits; not the edits themselves, which change on every call).
 fn audition_with(
     inner: &mut Inner,
     engine: &dyn Engine,
     id: u32,
     curve: Option<Curve>,
     expected: u64,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if inner.recovery.as_deref().is_some_and(|r| r.contains("newer version")) {
         return Err(inner.recovery.clone().unwrap());
     }
     if expected != inner.doc.revision {
         return Err("These EQ settings were changed elsewhere; showing the latest.".into());
     }
-    let stored = inner.doc.desired_chain();
-    let chain = match curve {
-        // Hearing an edit needs the EQ on, with this preset playing; otherwise the drag is only
-        // an edit, kept by the commit at its end.
-        Some(c) if inner.doc.enabled && inner.doc.selected == Some(id) => {
-            c.validate().map_err(|e| e.to_string())?;
-            let too_high = engine
-                .sample_rate()
-                .is_some_and(|rate| !c.bands_at_or_above_nyquist(rate).is_empty());
-            if too_high || inner.bypassed {
-                return Ok(()); // the commit says why it cannot play on this track
-            }
-            dsp::filter_chain(&c)
-        }
-        Some(_) => return Ok(()),
-        None if inner.bypassed => None,
-        None => stored,
+    let shown = |inner: &Inner| {
+        (inner.status.clone(), inner.detail.clone(), inner.bypassed, inner.draft.is_some())
     };
-    if engine.peq_known() && inner.applied == chain {
-        return Ok(());
-    }
-    match engine.tune_peq(chain.clone()) {
-        Ok(()) => {
-            inner.applied = chain;
-            Ok(())
+    let before = shown(inner);
+    let previous_draft = inner.draft.clone();
+    match curve {
+        Some(c) => {
+            // Only the selected preset is edited here; anything else is a stale panel.
+            let Some(stored) = inner.doc.selected_preset().filter(|p| p.id == id) else {
+                return Ok(false);
+            };
+            c.validate().map_err(|e| e.to_string())?;
+            inner.draft = (c != stored.working).then_some(Draft { id, curve: c });
         }
-        Err(e) => {
+        None => inner.draft = None,
+    }
+    // From here as a track change would: heard if the EQ is on, bypassed if a band is too high.
+    let chain = inner.doc.playing_chain(inner.draft.as_ref());
+    let too_high = match (&chain, engine.sample_rate()) {
+        (Some(_), Some(rate)) => inner
+            .doc
+            .playing(inner.draft.as_ref())
+            .map(|c| (c.bands_at_or_above_nyquist(rate), rate))
+            .filter(|(bands, _)| !bands.is_empty()),
+        _ => None,
+    };
+    let wanted = if too_high.is_some() { None } else { chain.clone() };
+    if !engine.peq_known() || inner.applied != wanted {
+        if let Err(e) = engine.tune_peq(wanted.clone()) {
             let detail = refused_detail(&e, inner.applied.is_some());
             let message = e.to_string();
             refused(inner, engine, e.reason, detail);
-            Err(message)
+            // What could not be installed is not kept as the edit being heard.
+            inner.draft = previous_draft;
+            return Err(message);
         }
+        inner.applied = wanted;
+        inner.hold = false;
     }
+    inner.bypassed = too_high.is_some();
+    if let Some((bands, rate)) = too_high {
+        inner.status = Status::Error { reason: nyquist_reason(&bands, rate) };
+        inner.detail = Some("The EQ is bypassed for this track only.".into());
+    } else if !inner.hold {
+        inner.status = Peq::status_for(&inner.doc, &chain, engine);
+        inner.detail = None;
+    }
+    Ok(shown(inner) != before)
 }
 
 /// What taking back an applied but unsaved change achieved.
@@ -794,15 +850,15 @@ fn undo_unsaved(engine: &dyn Engine, previous: &Option<String>) -> Undo {
 
 /// The body of [`Peq::on_track`]. Returns whether the state shown changed.
 fn track_with(inner: &mut Inner, engine: &dyn Engine) -> bool {
-    let chain = inner.doc.desired_chain();
+    let chain = inner.doc.playing_chain(inner.draft.as_ref());
     let before = (inner.status.clone(), inner.detail.clone(), inner.bypassed);
     let bands = match (&chain, engine.sample_rate()) {
         (None, _) => vec![],
         (Some(_), None) => return false, // nothing open yet; the next event will say
         (Some(_), Some(rate)) => inner
             .doc
-            .selected_preset()
-            .map(|p| p.working.bands_at_or_above_nyquist(rate))
+            .playing(inner.draft.as_ref())
+            .map(|c| c.bands_at_or_above_nyquist(rate))
             .unwrap_or_default()
             .into_iter()
             .map(|b| (b, rate))
@@ -1085,6 +1141,7 @@ mod tests {
             hold: false,
             pending: HashMap::new(),
             next_token: 1,
+            draft: None,
         };
         restore_with(&mut inner, &engine);
         assert!(matches!(inner.status, Status::Active { .. }), "{:?}", inner.status);
@@ -1116,6 +1173,7 @@ mod tests {
         assert_eq!(engine.peq(), heard);
         assert_eq!(inner.applied, heard);
         assert_eq!(inner.doc, doc, "an audition never changes the document");
+        assert_eq!(inner.draft, Some(Draft { id: 1, curve: curve(4.0) }));
         // The drag's end commits the same curve: already installed, so nothing is reinstalled.
         let calls = engine.calls.borrow().len();
         let save = |_: &[(&str, Option<&str>)]| Ok(());
@@ -1124,6 +1182,7 @@ mod tests {
         assert_eq!(engine.calls.borrow().len(), calls + 1);
         assert_eq!(engine.peq(), heard);
         assert_eq!(inner.doc.revision, rev + 1);
+        assert_eq!(inner.draft, None, "saved, so no longer an unsaved edit");
         assert_ne!(Some(stored), heard);
     }
 
@@ -1135,29 +1194,67 @@ mod tests {
         audition_with(&mut inner, &engine, 1, None, rev).unwrap();
         assert_eq!(engine.peq().as_deref(), Some(stored.as_str()));
         assert_eq!(inner.applied.as_deref(), Some(stored.as_str()));
+        assert_eq!(inner.draft, None);
     }
 
     #[test]
-    fn audition_only_plays_through_an_enabled_selected_eq() {
-        let (mut inner, engine, stored) = running();
+    fn audition_edits_only_the_selected_preset_and_plays_only_what_can_play() {
+        let (mut inner, engine, _) = running();
         let rev = inner.doc.revision;
         let calls = engine.calls.borrow().len();
-        // Another preset, a stale revision, a bad curve: nothing reaches the player.
-        audition_with(&mut inner, &engine, 99, Some(curve(9.0)), rev).unwrap();
+        // Another preset, a stale revision, a bad curve: nothing reaches the player or the edit.
+        assert_eq!(audition_with(&mut inner, &engine, 99, Some(curve(9.0)), rev), Ok(false));
         assert!(audition_with(&mut inner, &engine, 1, Some(curve(9.0)), rev + 7).is_err());
         let mut bad = curve(9.0);
         bad.bands[0].q = 0.0;
         assert!(audition_with(&mut inner, &engine, 1, Some(bad), rev).is_err());
-        // A band the track's rate cannot play is left to the commit to report.
+        // The stored curve itself is not an edit.
+        assert_eq!(audition_with(&mut inner, &engine, 1, Some(curve(2.0)), rev), Ok(false));
+        assert_eq!(engine.calls.borrow().len(), calls);
+        assert_eq!(inner.draft, None);
+        // A band the track's rate cannot play: kept as the edit, and the EQ is bypassed for this
+        // track and says why, as for a saved curve.
         let mut high = curve(9.0);
         high.bands[0].freq = 30_000.0;
-        audition_with(&mut inner, &engine, 1, Some(high), rev).unwrap();
-        assert_eq!(engine.calls.borrow().len(), calls);
-        assert_eq!(engine.peq().as_deref(), Some(stored.as_str()));
-        // Switched off: an edit is still accepted (the commit keeps it) but not heard.
-        inner.doc.enabled = false;
+        assert_eq!(audition_with(&mut inner, &engine, 1, Some(high), rev), Ok(true));
+        assert_eq!(engine.peq(), None);
+        assert!(inner.bypassed && matches!(inner.status, Status::Error { .. }));
+        assert!(inner.draft.is_some());
+        // Switched off: an edit is kept but not heard; switched back on, it is.
+        let save = |_: &[(&str, Option<&str>)]| Ok(());
+        let off = Op::SetEnabled { enabled: false };
+        commit_with(&mut inner, &engine, &save, off, rev).0.unwrap();
+        let rev = inner.doc.revision;
         audition_with(&mut inner, &engine, 1, Some(curve(9.0)), rev).unwrap();
-        assert_eq!(engine.calls.borrow().len(), calls);
+        assert_eq!(engine.peq(), None);
+        commit_with(&mut inner, &engine, &save, Op::SetEnabled { enabled: true }, rev).0.unwrap();
+        assert_eq!(engine.peq(), dsp::filter_chain(&curve(9.0)));
+        assert_eq!(inner.doc.presets[0].working, curve(2.0), "an edit is never saved by itself");
+    }
+
+    #[test]
+    fn a_draft_plays_across_tracks_until_saved_or_dropped() {
+        let (mut inner, engine, _) = running();
+        let save = |_: &[(&str, Option<&str>)]| Ok(());
+        let rev = inner.doc.revision;
+        assert_eq!(audition_with(&mut inner, &engine, 1, Some(curve(9.0)), rev), Ok(true));
+        let heard = dsp::filter_chain(&curve(9.0));
+        // The next track keeps playing the edit, and it counts as heard.
+        track_with(&mut inner, &engine);
+        assert_eq!(engine.peq(), heard);
+        assert!(matches!(inner.status, Status::Active { .. }), "{:?}", inner.status);
+        assert_eq!(Peq::snapshot(&inner).draft.map(|d| d.curve), Some(curve(9.0)));
+        // A rename keeps it.
+        let rename = Op::Rename { id: 1, name: "Renamed".into() };
+        commit_with(&mut inner, &engine, &save, rename, rev).0.unwrap();
+        assert!(inner.draft.is_some());
+        assert_eq!(engine.peq(), heard);
+        // Any change to the curves drops it, and what is stored plays.
+        let op = Op::EditCurve { id: 1, curve: curve(4.0) };
+        let rev = inner.doc.revision;
+        commit_with(&mut inner, &engine, &save, op, rev).0.unwrap();
+        assert_eq!(inner.draft, None);
+        assert_eq!(engine.peq(), dsp::filter_chain(&curve(4.0)));
     }
 
     #[test]
@@ -1169,6 +1266,7 @@ mod tests {
         assert!(err.contains("refused"), "{err}");
         assert!(matches!(inner.status, Status::Error { .. }) && inner.hold);
         assert_eq!(inner.applied.as_deref(), Some(stored.as_str()));
+        assert_eq!(inner.draft, None, "what could not be installed is not kept");
     }
 
     #[test]

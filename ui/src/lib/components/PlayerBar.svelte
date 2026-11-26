@@ -97,10 +97,15 @@
 	);
 	// Lit while an EQ preset is on, for the same reason.
 	let eqOn = $state(false);
+	// And carries a dot while the EQ panel has unsaved changes playing.
+	let eqUnsaved = $state(false);
 	$effect(() => {
 		let stop: (() => void) | undefined;
 		let gone = false;
-		const show = (s: { enabled: boolean; selected: number | null }) => (eqOn = s.enabled && s.selected != null);
+		const show = (s: { enabled: boolean; selected: number | null; draft?: { id: number } | null }) => {
+			eqOn = s.enabled && s.selected != null;
+			eqUnsaved = !!s.draft && s.draft.id === s.selected;
+		};
 		api.getPeqState().then(show, () => {});
 		api.onPeqState(show).then((un) => (gone ? un() : (stop = un)));
 		return () => {
@@ -485,12 +490,14 @@
 			<Button
 				variant={ui.eqOpen ? 'secondary' : 'ghost'}
 				size="icon-sm"
+				class="relative"
 				onclick={() => (ui.eqOpen = !ui.eqOpen)}
 				aria-label={t('dialogs.eq.open')}
 				title={t('dialogs.eq.open')}
 				aria-expanded={ui.eqOpen}
 			>
 				<HugeiconsIcon icon={EaseCurveControlPointsIcon} class="h-5 w-5 {eqOn ? 'text-primary' : ''}" />
+				{#if eqUnsaved}<span class="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-amber-500"></span>{/if}
 			</Button>
 			<Button
 				variant={ui.tempoPitchOpen ? 'secondary' : 'ghost'}
