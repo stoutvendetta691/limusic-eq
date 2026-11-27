@@ -135,10 +135,16 @@ fn run(
         // Frames a second at most.
         const FPS: f64 = 60.0;
         let mut analyzer: Option<Analyzer> = None;
+        let mut rate = 0;
         let mut last = Instant::now();
         let mut quiet = false;
         let every = Duration::from_secs_f64(1.0 / FPS);
         capture::capture(ready, &alive, |block| {
+            // A new analyser for a new rate (the device capture runs at the device's own).
+            if rate != block.rate {
+                rate = block.rate;
+                analyzer = None;
+            }
             let a = analyzer.get_or_insert_with(|| Analyzer::new(block.rate as f64, freqs, 3.0));
             match block.samples {
                 Some(samples) => a.push(samples, block.channels),

@@ -30,13 +30,14 @@ use windows::Win32::Media::Audio::{
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
     DEVICE_STATE_ACTIVE, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVE_FORMAT_PCM,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, BLOB, CLSCTX_ALL,
+    COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcessId, SetEvent, WaitForSingleObject,
@@ -55,8 +56,6 @@ const QUIET_BEFORE_CHECK: Duration = Duration::from_secs(2);
 /// steps, which is how the first Windows run's process capture "heard sound" (peak 0.000) while
 /// delivering nothing, so the fallback never ran.
 const PLAYING_PEAK: f32 = 0.001;
-/// [`PLAYING_PEAK`] in 16-bit steps.
-const SOUND_STEPS: i16 = 33;
 
 /// Some captured audio, or `frames` frames of nothing.
 pub struct Block<'a> {
@@ -311,6 +310,7 @@ struct Stream {
     packets: Event,
     whole_device: bool,
     samples: Vec<f32>,
+    format: Format,
 }
 
 impl Drop for Stream {
@@ -390,11 +390,35 @@ impl Stream {
         }
     }
 
-    /// The loopback of an output device: everything it plays.
+    /// The loopback of an output device: everything it plays, in the device's own mix format
+    /// (a device loopback refuses the converted 16-bit format the process capture uses).
     unsafe fn open_device(device: &IMMDevice) -> windows::core::Result<Stream> {
-        unsafe { Self::start(device.Activate::<IAudioClient>(CLSCTX_ALL, None)?, true) }
+        unsafe {
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let mix = client.GetMixFormat()?;
+            let format = Format::of(mix);
+            let result = match format {
+                Some(_) => client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    1_000_000,
+                    0,
+                    mix,
+                    None,
+                ),
+                None => Err(windows::core::Error::new(
+                    E_UNEXPECTED,
+                    "the device's mix format is not one the spectrum reads",
+                )),
+            };
+            CoTaskMemFree(Some(mix as *const _));
+            result?;
+            // Polled, not event-driven: the event only paces the wait.
+            Self::finish(client, format.unwrap(), true, false)
+        }
     }
 
+    /// Initialize `client` for 16-bit stereo at 48 kHz, converted by the engine (process capture).
     unsafe fn start(client: IAudioClient, whole_device: bool) -> windows::core::Result<Stream> {
         unsafe {
             let block_align = CHANNELS * 2;
@@ -419,16 +443,31 @@ impl Stream {
                 &format,
                 None,
             )?;
+            let format = Format { rate: RATE, channels: CHANNELS as usize, sample: Sample::I16 };
+            Self::finish(client, format, whole_device, true)
+        }
+    }
+
+    unsafe fn finish(
+        client: IAudioClient,
+        format: Format,
+        whole_device: bool,
+        events: bool,
+    ) -> windows::core::Result<Stream> {
+        unsafe {
             let capture: IAudioCaptureClient = client.GetService()?;
             let packets = Event::new()?;
-            client.SetEventHandle(packets.0)?;
+            if events {
+                client.SetEventHandle(packets.0)?;
+            }
             client.Start()?;
             Ok(Stream {
                 client,
                 capture,
                 packets,
                 whole_device,
-                samples: Vec::with_capacity(RATE as usize / 10 * CHANNELS as usize),
+                samples: Vec::with_capacity(format.rate as usize / 10 * format.channels),
+                format,
             })
         }
     }
@@ -436,7 +475,7 @@ impl Stream {
     /// Wait for the engine (at most `WAIT_MS`), then hand over every packet it has, or a stretch
     /// of silence if it had none. Returns whether any of it was sound (above [`PLAYING_PEAK`]).
     unsafe fn read(&mut self, on_block: &mut impl FnMut(Block)) -> windows::core::Result<bool> {
-        let channels = CHANNELS as usize;
+        let Format { rate, channels, sample } = self.format;
         let woke = unsafe { WaitForSingleObject(self.packets.0, WAIT_MS) };
         let mut got = false;
         let mut sound = false;
@@ -451,15 +490,16 @@ impl Stream {
             let n = frames as usize;
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null();
             if !silent {
-                let raw = unsafe { std::slice::from_raw_parts(data as *const i16, n * channels) };
-                sound |= raw.iter().any(|&s| s.unsigned_abs() > SOUND_STEPS as u16);
+                let count = n * channels;
+                let bytes = unsafe { std::slice::from_raw_parts(data, count * sample.bytes()) };
                 self.samples.clear();
-                self.samples.extend(raw.iter().map(|&s| s as f32 / 32_768.0));
+                sample.convert(bytes, &mut self.samples);
+                sound |= self.samples.iter().any(|s| s.abs() > PLAYING_PEAK);
             }
             unsafe { self.capture.ReleaseBuffer(frames) }?;
             got = true;
             on_block(Block {
-                rate: RATE,
+                rate,
                 channels,
                 samples: (!silent).then_some(&self.samples[..]),
                 frames: n,
@@ -469,13 +509,99 @@ impl Stream {
         // Nothing came: nothing is playing, which the display shows as falling.
         if !got && woke == WAIT_TIMEOUT {
             on_block(Block {
-                rate: RATE,
+                rate,
                 channels,
                 samples: None,
-                frames: (RATE * WAIT_MS / 1000) as usize,
+                frames: (rate * WAIT_MS / 1000) as usize,
                 whole_device: self.whole_device,
             });
         }
         Ok(sound)
     }
 }
+
+/// The layout of the captured samples.
+#[derive(Clone, Copy)]
+struct Format {
+    rate: u32,
+    channels: usize,
+    sample: Sample,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sample {
+    I16,
+    I24,
+    I32,
+    F32,
+}
+
+impl Sample {
+    fn bytes(self) -> usize {
+        match self {
+            Sample::I16 => 2,
+            Sample::I24 => 3,
+            Sample::I32 | Sample::F32 => 4,
+        }
+    }
+
+    /// Little-endian samples to -1.0..1.0.
+    fn convert(self, bytes: &[u8], out: &mut Vec<f32>) {
+        match self {
+            Sample::I16 => out.extend(
+                bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32_768.0),
+            ),
+            Sample::I24 => out.extend(
+                bytes
+                    .chunks_exact(3)
+                    .map(|b| i32::from_le_bytes([0, b[0], b[1], b[2]]) as f32 / 2_147_483_648.0),
+            ),
+            Sample::I32 => out.extend(
+                bytes
+                    .chunks_exact(4)
+                    .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2_147_483_648.0),
+            ),
+            Sample::F32 => out.extend(
+                bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            ),
+        }
+    }
+}
+
+impl Format {
+    /// What a mix format holds, if it is plain PCM or float the spectrum can read.
+    unsafe fn of(format: *const WAVEFORMATEX) -> Option<Format> {
+        // WAVEFORMATEX is packed: read it as it lies.
+        let f = unsafe { std::ptr::read_unaligned(format) };
+        let float = match f.wFormatTag as u32 {
+            WAVE_FORMAT_PCM => false,
+            WAVE_FORMAT_IEEE_FLOAT_TAG => true,
+            WAVE_FORMAT_EXTENSIBLE_TAG if f.cbSize >= 22 => {
+                let x = unsafe { std::ptr::read_unaligned(format as *const WAVEFORMATEXTENSIBLE) };
+                // KSDATAFORMAT_SUBTYPE_PCM and _IEEE_FLOAT differ only in their first field.
+                match x.SubFormat.data1 {
+                    1 => false,
+                    3 => true,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let sample = match (float, f.wBitsPerSample) {
+            (true, 32) => Sample::F32,
+            (false, 16) => Sample::I16,
+            (false, 24) => Sample::I24,
+            (false, 32) => Sample::I32,
+            _ => return None,
+        };
+        let channels = f.nChannels as usize;
+        (channels > 0 && f.nBlockAlign as usize == channels * sample.bytes()).then_some(Format {
+            rate: f.nSamplesPerSec,
+            channels,
+            sample,
+        })
+    }
+}
+
+const WAVE_FORMAT_IEEE_FLOAT_TAG: u32 = 3;
+const WAVE_FORMAT_EXTENSIBLE_TAG: u32 = 0xFFFE;
