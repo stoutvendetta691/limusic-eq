@@ -20,7 +20,6 @@ and the Parametric EQ section in Settings. A change in either shows in the other
 | Preset library, storage, status, auditions, IPC | `src-tauri/src/peq.rs`, commands in `src-tauri/src/commands.rs` |
 | AutoEQ index search and preset download | `src-tauri/src/autoeq.rs` |
 | Graph panel (player bar) | `ui/src/lib/components/EqPanel.svelte`; drawing and gesture math in `ui/src/lib/eqgraph.ts`, checked by `eqgraph.check.ts` |
-| Spectrum behind the graph | `src-tauri/src/spectrum/` (`capture.rs` Windows process loopback, `analyzer.rs` FFT and levels, `mod.rs` thread and keepalive) |
 | Settings UI | `ui/src/lib/components/ParametricEqSettings.svelte`, helpers in `ui/src/lib/peq.ts` |
 | Portable build | `scripts/build-portable.ps1`, `scripts/verify-portable.ps1`, `build/portable-inputs.json` |
 
@@ -113,8 +112,6 @@ so neither end is coarse.
   apart, a high shelf, all at 0 dB). The first edit creates a flat preset called "Custom", switches
   the EQ on, and is then an unsaved change to it; an import from the panel switches the EQ on too.
   Moving a dot in this panel means wanting to hear it.
-- **Spectrum** (a switch under the graph, remembered): what Limusic is playing, after
-  the EQ, drawn behind the curve. See "Spectrum" below.
 
 ## Unsaved changes
 
@@ -173,43 +170,6 @@ changes.
 `export_peq_preset(id)` writes the working curve as APO text (`Preamp:` and one `Filter n: ON|OFF
 PK|LSC|HSC Fc … Hz Gain … dB Q …` line per band, keeping `PEQ` where the import used it) through a
 save dialog. Importing the file gives the same curve back (tested).
-
-## Spectrum
-
-The panel can draw what Limusic is playing behind the curve, after the EQ, as a filled area on its
-own scale (0 dBFS at the top of the plot, -90 dBFS at the bottom; a full-scale sine reads 0).
-
-- The audio never reaches the webview (libmpv plays it), so the page cannot use Web Audio as a
-  browser extension does. Instead `spectrum/capture.rs` asks Windows for a copy of this process's
-  own output with WASAPI process loopback (`ActivateAudioInterfaceAsync` on
-  `VAD\Process_Loopback`, Limusic's process tree, 16-bit stereo 48 kHz). Other programs' sound is
-  not included. It is a read-only tap: playback is not touched, and a failure only hides the
-  spectrum. It needs Windows 10 version 2004 or later; elsewhere the panel says so under the graph.
-- If the process capture hears nothing for 2 s while Limusic's own audio session is audibly
-  playing (its peak meter, found through each output device's session manager), the capture moves
-  to the loopback of the device that session plays on: everything that device plays. Frames then
-  carry `wholeDevice: true`, and the panel says so under the graph. The capture logs what it
-  receives (`spectrum:` lines in `limusic.log`: when it first hears sound, a switch to the device,
-  and a count of blocks, silent blocks and the peak when it stops).
-- When the spectrum stays flat on a PC, `crates/spectrum-probe` (built by the "Spectrum probe"
-  workflow in a few minutes, `spectrum-probe.exe`) reports each step on that PC while Limusic
-  plays: every output device's sessions and mix format, each way of opening its loopback with the
-  error Windows gives, a two-second listen on the first that works, process loopback of
-  Limusic's tree from a separate process, and the device loopback opened while a process capture
-  is held, as Limusic does. It prints the report and saves it as `spectrum-probe-report.txt`.
-- `spectrum/analyzer.rs` keeps the latest samples (channels averaged) and computes three
-  Blackman-Harris FFTs, as multi-resolution analysers do: about 340 ms below 160 Hz (16384 samples
-  at 48 kHz, 2.9 Hz bins, so bass notes stay apart), 170 ms in the middle and 85 ms above 1.25 kHz
-  (so the treble follows the music closely), blended across an octave at each handover. Each of the
-  panel's 241 log-spaced frequencies reads the loudest bin in its share of the grid, or the two
-  bins either side where the share is narrower than a bin. A 3 dB per octave tilt around 1 kHz
-  makes music (and pink noise) read about level, and the display rises fast and falls over about
-  a fifth of a second. Tests check calibration, leakage, close tones, pink noise and ballistics.
-- `spectrum_start(points)` starts the capture thread for the calling window, or keeps it going;
-  frames come as `spectrum-frame` events at up to 60 a second, each level a byte in half-dB steps
-  above -120 dBFS. The panel calls it every 2 s while it is open with the switch on, and calls
-  `spectrum_stop` when it closes; without calls the capture stops by itself after 5 s. Once
-  everything has faded to the floor, no frames are sent until sound returns.
 
 ## Presets and storage
 

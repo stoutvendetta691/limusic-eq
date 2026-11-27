@@ -49,7 +49,6 @@
 		curveDb,
 		dragTo,
 		flatCurve,
-		freqGrid,
 		gOf,
 		longHz,
 		nudge,
@@ -130,9 +129,7 @@
 	}
 
 	let unlisten: (() => void) | undefined;
-	let unlistenSpectrum: (() => void) | undefined;
 	onMount(async () => {
-		unlistenSpectrum = await api.onSpectrumFrame(spectrumFrame);
 		unlisten = await api.onPeqState(took);
 		try {
 			took(await api.getPeqState());
@@ -142,7 +139,6 @@
 	});
 	onDestroy(() => {
 		unlisten?.();
-		unlistenSpectrum?.();
 		clearTimeout(searchTimer);
 	});
 	// A reopened panel shows the latest state, whatever Settings did meanwhile.
@@ -486,90 +482,6 @@
 		curve.bands.filter((b) => b.id === selectedBand || b.id === hovered || b.id === dragging?.id)
 	);
 
-	// ---- The spectrum: what is playing, after the EQ, behind the curve (Windows 10 2004+). ----
-
-	const SPECTRUM_POINTS = 240;
-	/** The spectrum's own scale, in dBFS (a full-scale sine reads 0): the plot's top and bottom. */
-	const SPECTRUM_TOP = 0;
-	const SPECTRUM_BOTTOM = -90;
-	const SPECTRUM_KEY = 'eq_spectrum';
-	const spectrumX = freqGrid(SPECTRUM_POINTS).map(xOf);
-	let showSpectrum = $state(readShowSpectrum());
-	let spectrumLevels = $state<number[] | null>(null);
-	/** Why there is no spectrum, when the system cannot provide one. */
-	let spectrumNote = $state<string | null>(null);
-	/** The spectrum shows the whole output device, not only Limusic. */
-	let spectrumWholeDevice = $state(false);
-	let latestLevels: number[] | null = null;
-	let spectrumRaf = 0;
-
-	function readShowSpectrum(): boolean {
-		try {
-			return localStorage.getItem(SPECTRUM_KEY) !== 'off';
-		} catch {
-			return true;
-		}
-	}
-	function setShowSpectrum(on: boolean) {
-		showSpectrum = on;
-		try {
-			localStorage.setItem(SPECTRUM_KEY, on ? 'on' : 'off');
-		} catch {
-			// Not remembered; it still applies now.
-		}
-	}
-	/** Frames come at up to 60 a second; draw the latest once per screen frame. */
-	function spectrumFrame(frame: api.SpectrumFrame) {
-		if (!open || !showSpectrum) return;
-		latestLevels = frame.levels;
-		spectrumWholeDevice = frame.wholeDevice;
-		if (!spectrumRaf)
-			spectrumRaf = requestAnimationFrame(() => {
-				spectrumRaf = 0;
-				spectrumLevels = latestLevels;
-			});
-	}
-	// Running while the panel is open and the spectrum is on; the backend stops on its own if
-	// these calls stop coming (the window closed or reloaded).
-	$effect(() => {
-		if (!open || !showSpectrum) return;
-		let stopped = false;
-		spectrumNote = null;
-		const ask = () =>
-			api.spectrumStart(SPECTRUM_POINTS).catch((e) => {
-				if (stopped) return;
-				spectrumNote = String(e);
-				clearInterval(timer);
-			});
-		const timer = setInterval(ask, 2000);
-		ask();
-		return () => {
-			stopped = true;
-			clearInterval(timer);
-			api.spectrumStop().catch(() => {});
-			cancelAnimationFrame(spectrumRaf);
-			spectrumRaf = 0;
-			latestLevels = null;
-			spectrumLevels = null;
-			spectrumWholeDevice = false;
-		};
-	});
-	const spectrumLine = $derived.by(() => {
-		const levels = spectrumLevels;
-		if (!levels || levels.length !== spectrumX.length) return null;
-		const span = SPECTRUM_TOP - SPECTRUM_BOTTOM;
-		let d = '';
-		for (let i = 0; i < levels.length; i++) {
-			const db = levels[i] / 2 - 120;
-			const y = Math.min(1, Math.max(0, (SPECTRUM_TOP - db) / span)) * plotH;
-			d += `${i ? 'L' : 'M'}${(spectrumX[i] * plotW).toFixed(1)},${y.toFixed(1)}`;
-		}
-		return d;
-	});
-	const spectrumArea = $derived(
-		spectrumLine && `${spectrumLine}L${plotW.toFixed(1)},${plotH}L0,${plotH}Z`
-	);
-
 	// ---- Fields under the graph (typed values may use the backend's full limits). ----
 
 	function typed(key: string, value: string) {
@@ -835,11 +747,6 @@
 					<text x={4} y={M.t + 8} class="fill-muted-foreground text-[9px]">vol</text>
 
 					<g transform="translate({M.l},{M.t})" class="pointer-events-none">
-						<!-- What is playing, after the EQ, on its own dBFS scale. -->
-						{#if spectrumArea && spectrumLine}
-							<path d={spectrumArea} class="fill-current text-primary opacity-[0.13]" />
-							<path d={spectrumLine} fill="none" class="stroke-current text-primary opacity-35" stroke-width="1" />
-						{/if}
 						<!-- Each band alone, faint. -->
 						{#each singles as s (s.id)}
 							<path
@@ -969,17 +876,8 @@
 						>
 					{/if}
 				{/if}
-				<label class="ms-auto flex items-center gap-1.5 text-muted-foreground" title={t('dialogs.eq.spectrum_hint')}>
-					<Switch size="sm" checked={showSpectrum} onCheckedChange={setShowSpectrum} />
-					{t('dialogs.eq.spectrum')}
-				</label>
+				<span class="ms-auto hidden text-muted-foreground sm:inline">{t('dialogs.eq.guide')}</span>
 			</div>
-			{#if showSpectrum && spectrumNote}
-				<p class="-mt-1.5 text-xs text-muted-foreground">{spectrumNote}</p>
-			{:else if showSpectrum && spectrumWholeDevice}
-				<p class="-mt-1.5 text-xs text-muted-foreground">{t('dialogs.eq.spectrum_device')}</p>
-			{/if}
-			<p class="-mt-1.5 hidden text-xs text-muted-foreground sm:block">{t('dialogs.eq.guide')}</p>
 
 			<!-- The selected band. -->
 			<div class="rounded-xl border p-3">

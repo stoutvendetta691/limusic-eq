@@ -45,7 +45,6 @@
     "imm32.dll",
     "iphlpapi.dll",
     "kernel32.dll",
-    "mmdevapi.dll",
     "normaliz.dll",
     "ntdll.dll",
     "ole32.dll",

@@ -334,3 +334,32 @@ UI checks in Chromium with a mocked backend (synthetic data, not committed):
   selects the preset picked.
 - The graph before and after the axis change, same preset, light and dark; tick labels at the
   expected places. No page errors.
+
+## Spectrum removed (2026-11-27)
+
+The spectrum behind the curve, its capture probe and the probe's workflow are removed; the
+other changes of 2026-11-26 and 2026-11-27 stay. On the test PC (Windows 11 build 26300,
+Experimental channel) Windows refused or silenced every way of capturing what is playing, for
+any program started normally: output-device loopback failed with E_INVALIDARG on all three
+outputs and in every format, and per-app loopback, of Limusic or of everything else, delivered
+zeros while Limusic's own session meter showed it playing. The same code captured sound only
+when started from a Claude Code shell, a launch condition no app can rely on, so the cause is
+outside Limusic (most likely the Experimental channel's new per-app microphone consent for
+unsigned desktop apps). Measuring inside the player instead (a band-pass bank and `astats`
+read through mpv's `af-metadata`) worked here but cost about a quarter of a CPU core for
+60 bands, so it was not pursued.
+
+Removed: `src-tauri/src/spectrum/`, the `spectrum_start`/`spectrum_stop` commands, the panel's
+Spectrum switch and drawing, `realfft` and the extra `windows` features in `src-tauri`,
+`mmdevapi.dll` from the portable import allow-list, `crates/spectrum-probe` and
+`.github/workflows/spectrum-probe.yml`. All of it is in git history (598f0e48 to a672dee5).
+
+| Command | Result |
+|---|---|
+| `cargo check -p limusic-app` | builds; `Cargo.lock` is back to its state before the spectrum |
+| `cargo clippy -p limusic-app --all-targets` | no warnings in EQ code (the rest are upstream's) |
+| `cargo test -p limusic-app --lib -- peq autoeq` | 21 passed |
+| `cargo fmt --all --check` | clean |
+| `pnpm check` (ui) | 0 errors, 0 warnings |
+| `pnpm test` (ui) | 34/34 self-checks |
+| `pnpm build` (ui), plain and with `VITE_LIMUSIC_PORTABLE=1` | built |

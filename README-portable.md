@@ -83,9 +83,6 @@ you hear, including the preamp; it turns red where it goes above 0 dB, where lou
   band back to 0 dB. **Export .txt** saves the preset as an Equalizer APO-style file.
 - With no preset yet, the graph starts flat. Moving the first dot creates a preset called
   **Custom** and switches the EQ on.
-- **Spectrum** (the switch under the graph) shows what Limusic is playing, after the EQ, behind
-  the curve. It needs Windows 10 version 2004 or later, runs only while the panel is open, and
-  sees only Limusic's own sound.
 
 ### AutoEQ
 

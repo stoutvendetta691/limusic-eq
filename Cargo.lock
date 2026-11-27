@@ -3551,7 +3551,6 @@ dependencies = [
  "pinyin",
  "player",
  "rand 0.8.6",
- "realfft",
  "regex",
  "reqwest 0.12.28",
  "rusqlite",
@@ -3582,7 +3581,6 @@ dependencies = [
  "wana_kana",
  "webkit2gtk",
  "windows 0.61.3",
- "windows-core 0.61.2",
  "zbus 5.18.0",
  "zip",
 ]
@@ -6342,14 +6340,6 @@ dependencies = [
  "windows 0.44.0",
  "zbus 3.15.2",
  "zvariant 3.15.2",
-]
-
-[[package]]
-name = "spectrum-probe"
-version = "1.5.0-rc.2"
-dependencies = [
- "windows 0.61.3",
- "windows-core 0.61.2",
 ]
 
 [[package]]
