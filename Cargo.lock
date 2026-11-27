@@ -6345,6 +6345,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "spectrum-probe"
+version = "1.5.0-rc.2"
+dependencies = [
+ "windows 0.61.3",
+ "windows-core 0.61.2",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

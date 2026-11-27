@@ -1,0 +1,26 @@
+[package]
+name = "spectrum-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Reports what Windows lets an app capture of what is playing, for the EQ panel's spectrum"
+
+# The same `windows` the app uses (src-tauri/Cargo.toml), so the probe calls exactly what
+# src-tauri/src/spectrum/capture.rs calls.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+  "Wdk_System_SystemServices",
+  "Win32_Devices_FunctionDiscovery",
+  "Win32_Foundation",
+  "Win32_Media_Audio",
+  "Win32_Media_Audio_Endpoints",
+  "Win32_Security",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_UI_Shell_PropertiesSystem",
+] }
+windows-core = "0.61"
