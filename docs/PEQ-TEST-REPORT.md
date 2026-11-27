@@ -292,3 +292,45 @@ the EQ panel while a song plays; the spectrum should move with the music, change
 dragged, fall away when playback is paused, and not react to other programs' sound.
 
 Still not run on Windows.
+
+## Save as new, an Ears-like frequency axis and a capture probe (2026-11-27)
+
+Two changes after trying the panel, and a tool for the spectrum:
+
+- The unsaved bar has **Save as new** next to Save and Discard, and the switch prompt has **Save
+  as new and switch**. The copy is named after the preset: a count after a space goes up ("Bass 2"
+  to "Bass 3"), any other name gets " 2" ("FT1" to "FT1 2"), skipping names in use. A number of
+  four digits or more is read as part of the name, so "Harman 2018" gives "Harman 2018 2", not
+  "Harman 2019".
+- The frequency axis is spaced as Ears spaces it: x with the fourth root of the frequency, fitted
+  to Ears' gridlines (within half a pixel), so each octave is about 1.19 times as wide as the one
+  below. 20 Hz stays at the left edge. Gridlines at 20, 50, 100, 200, 500, 1k, 2k, 3k, 5k, 7k,
+  10k, 15k and 20k.
+- `crates/spectrum-probe` and the "Spectrum probe" workflow: see `docs/PEQ.md`, "Spectrum".
+
+Third and fourth Windows runs (`limusic.log`): the spectrum still did not move. The process
+capture of Limusic's own tree starts but delivers only 16-bit dither (peak 0.00003) while
+Limusic's own session meter reads 0.03 to 0.06, so the fallback runs; opening the device's
+loopback then fails with E_INVALIDARG ("The parameter is incorrect"), both with the 16-bit
+conversion and with the device's own mix format. Which call refuses it, and whether a separate
+process can capture Limusic, is what the probe reports.
+
+| Command | Result |
+|---|---|
+| `node --experimental-strip-types` on `peq.check.ts` and `eqgraph.check.ts` | pass (new: names for copies; octave widths, 1 kHz position, inversion, drawing density) |
+| `pnpm check` (ui) | 0 errors, 0 warnings |
+| `pnpm test` (ui) | 34/34 self-checks |
+| `pnpm build` (ui), plain and with `VITE_LIMUSIC_PORTABLE=1` | built |
+| `cargo clippy -p spectrum-probe`, for `x86_64-pc-windows-msvc` and Linux | clean (not linked here: no MSVC libraries on Linux; the workflow builds it) |
+| `cargo fmt --all --check` | clean |
+
+No Rust code of the app changed.
+
+UI checks in Chromium with a mocked backend (synthetic data, not committed):
+
+- A key press on a dot, then **Save as new**: one `saveAs` from the preset with the name plus
+  " 2", the copy selected, the bar gone, no `editCurve` (the original unchanged).
+- Another edit, then another preset: the prompt offers Save as new and switch; it saves " 3" and
+  selects the preset picked.
+- The graph before and after the axis change, same preset, light and dark; tick labels at the
+  expected places. No page errors.

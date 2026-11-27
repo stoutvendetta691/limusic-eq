@@ -75,7 +75,9 @@ you hear, including the preamp; it turns red where it goes above 0 dB, where lou
   anything, a green **recommended** level appears; **Use** sets the preamp to it.
 - Changes are not saved on their own. While you tweak, a bar under the graph says there are
   unsaved changes (and the EQ button shows a small amber dot). **Save** keeps them in the preset;
-  **Discard** goes back to the saved version. Picking another preset asks first. Unsaved changes
+  **Save as new** keeps them as a copy named after it ("FT1 2", or "Bass 3" after "Bass 2") and
+  leaves the preset as it was; **Discard** goes back to the saved version. Picking another preset
+  asks first. Unsaved changes
   keep playing across songs, but are lost when Limusic closes.
 - To keep a copy instead, type a new name and choose **Save as new**. **Reset all** puts every
   band back to 0 dB. **Export .txt** saves the preset as an Equalizer APO-style file.

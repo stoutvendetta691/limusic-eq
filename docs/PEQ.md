@@ -82,6 +82,15 @@ faintly, and the total response in bold, preamp included, computed with the same
 is heard; where it rises above 0 dB it is drawn red, since loud passages can clip there. Under the
 graph, "peak" gives the total's highest point.
 
+The frequency axis is spaced as the Ears browser extension spaces its graph: x runs with the fourth
+root of the frequency (`xOf` in `eqgraph.ts`; Ears' gridlines fit x = a + b·f^0.25 to half a
+pixel), so each octave is about 1.19 times as wide as the one below. The mids and treble, where
+most corrections are, get more room than on a log scale, and the lowest octaves less: 1 kHz sits
+36% of the way across rather than half way. Unlike Ears, 20 Hz is the left edge rather than 0 Hz.
+Gridlines are at 20, 50, 100, 200, 500 Hz, 1, 2, 3, 5, 7, 10, 15 and 20 kHz; a narrow panel drops
+the labels that would crowd. Curves are drawn through log-spaced and evenly spaced points merged,
+so neither end is coarse.
+
 - Drag a dot: left and right is frequency, up and down is gain; hold Shift to move along one
   direction only. A press that moves less than 4 px is a click: it selects the dot and changes
   nothing, and the dot does not jump to the pointer when a drag starts. Scroll on a dot, or
@@ -95,7 +104,7 @@ graph, "peak" gives the total's highest point.
 - The knob in the left gutter is the preamp. "recommended" is the preamp that keeps the curve's
   peak at 0 dB; **Use** applies it. Nothing applies it otherwise.
 - Edits are not saved as they are made (see "Unsaved changes" below). A bar under the graph says
-  so, with **Save** and **Discard**. The preset bar has a name field and **Save** (or **Save as
+  so, with **Save**, **Save as new** and **Discard**. The preset bar has a name field and **Save** (or **Save as
   new** with a new name, which saves a copy and selects it), **Delete preset** (asks once more),
   **Reset all** (every band to 0 dB, kept where it is; an unsaved change like any edit),
   **Export .txt**, **Import .txt**, a search box and a chip per preset.
@@ -125,10 +134,14 @@ started from.
    drops it.
    It is never written to the database: quitting the app discards it.
 3. **Save** commits `editCurve` with the draft; the stored preset is then what is heard.
+   **Save as new** commits `saveAs` from the preset with the draft and the next free numbered name
+   (`nextName` in `peq.ts`: a count of up to three digits after a space goes up, "Bass 2" to
+   "Bass 3"; any other name gets " 2", "FT1" to "FT1 2" and "Harman 2018" to "Harman 2018 2"),
+   which selects the copy and leaves the original as it was saved.
    **Discard** sends `audition_peq(id, null, ...)`, which drops the draft and puts the stored curve
    back on the player.
-4. Picking another preset while there is a draft asks first: **Save and switch**, **Discard and
-   switch** or **Cancel**. An import preview says that importing discards it.
+4. Picking another preset while there is a draft asks first: **Save and switch**, **Save as new
+   and switch**, **Discard and switch** or **Cancel**. An import preview says that importing discards it.
 
 ### Live retune
 
@@ -178,6 +191,12 @@ own scale (0 dBFS at the top of the plot, -90 dBFS at the bottom; a full-scale s
   carry `wholeDevice: true`, and the panel says so under the graph. The capture logs what it
   receives (`spectrum:` lines in `limusic.log`: when it first hears sound, a switch to the device,
   and a count of blocks, silent blocks and the peak when it stops).
+- When the spectrum stays flat on a PC, `crates/spectrum-probe` (built by the "Spectrum probe"
+  workflow in a few minutes, `spectrum-probe.exe`) reports each step on that PC while Limusic
+  plays: every output device's sessions and mix format, each way of opening its loopback with the
+  error Windows gives, a two-second listen on the first that works, process loopback of
+  Limusic's tree from a separate process, and the device loopback opened while a process capture
+  is held, as Limusic does. It prints the report and saves it as `spectrum-probe-report.txt`.
 - `spectrum/analyzer.rs` keeps the latest samples (channels averaged) and computes three
   Blackman-Harris FFTs, as multi-resolution analysers do: about 340 ms below 160 Hz (16384 samples
   at 48 kHz, 2.9 Hz bins, so bass notes stay apart), 170 ms in the middle and 85 ms above 1.25 kHz

@@ -1,6 +1,6 @@
 // Run: node --experimental-strip-types ui/src/lib/peq.check.ts
 import {
-	importName, parseField, sameCurve, statusLine, withBand, withNewBand, withoutBand, type Curve
+	importName, nextName, parseField, sameCurve, statusLine, withBand, withNewBand, withoutBand, type Curve
 } from './peq.ts';
 
 function ok(condition: boolean, message: string) {
@@ -36,6 +36,12 @@ ok(importName('HE400se.txt', []) === 'HE400se', 'Import names drop .txt');
 ok(importName('HE400se.TXT', ['he400se']) === 'HE400se (2)', 'Import names avoid clashes, ignoring case');
 ok(importName('HE400se.txt', ['HE400se', 'HE400se (2)']) === 'HE400se (3)', 'Clashes keep counting');
 ok(importName('.txt', []) === 'Imported preset', 'An empty name gets a default');
+ok(nextName('FT1', ['FT1']) === 'FT1 2', 'A copy gets " 2"; a number without a space is part of the name');
+ok(nextName('Bass Boost 2', ['Bass Boost', 'Bass Boost 2']) === 'Bass Boost 3', 'A trailing number counts up');
+ok(nextName('Take 9', ['Take 9', 'take 10']) === 'Take 11', 'Names in use are skipped, ignoring case');
+ok(nextName('  Mine  ', []) === 'Mine 2', 'Spaces around the name go');
+ok(nextName('Harman 2018', []) === 'Harman 2018 2' && nextName('Mix 999', []) === 'Mix 1000', 'A year is part of the name; counts go up to 999');
+ok(nextName('y'.repeat(80), []).length <= 80 && nextName('y'.repeat(80), []).endsWith(' 2'), 'Copies stay within the limit');
 ok(importName('x'.repeat(100), ['x'.repeat(80)]).length <= 80, 'Names stay within the limit');
 
 console.log('ok');

@@ -66,13 +66,19 @@ export function recommendedPreamp(c: Curve): number {
 
 // ---- Scales. x and y are fractions of the plot, 0 to 1, left to right and top to bottom. ----
 
-const LOG_SPAN = Math.log(VIEW.fMax / VIEW.fMin);
-export const xOf = (f: number) => Math.log(f / VIEW.fMin) / LOG_SPAN;
-export const fOf = (x: number) => VIEW.fMin * Math.exp(x * LOG_SPAN);
+// Frequency runs on a fourth-root scale, as the Ears extension draws it (its gridlines fit
+// x = a + b * f^0.25 to half a pixel): each octave gets about 19% more room than the one below, so
+// the mids and treble, where most corrections are, get more width than on a log scale and the
+// lowest octaves less. Unlike Ears, 20 Hz is the left edge rather than 0 Hz.
+const POW = 0.25;
+const P_MIN = VIEW.fMin ** POW;
+const P_SPAN = VIEW.fMax ** POW - P_MIN;
+export const xOf = (f: number) => (Math.max(0, f) ** POW - P_MIN) / P_SPAN;
+export const fOf = (x: number) => Math.max(0, P_MIN + x * P_SPAN) ** (1 / POW);
 export const yOf = (g: number) => (VIEW.gMax - g) / (VIEW.gMax - VIEW.gMin);
 export const gOf = (y: number) => VIEW.gMax - y * (VIEW.gMax - VIEW.gMin);
 
-export const FREQ_TICKS = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
+export const FREQ_TICKS = [20, 50, 100, 200, 500, 1000, 2000, 3000, 5000, 7000, 10000, 15000, 20000];
 export const GAIN_TICKS = [24, 18, 12, 6, 0, -6, -12, -18, -24];
 
 /** "1.2k", "20k", "105": short labels for the axis and the dots. */
@@ -180,7 +186,14 @@ export function pathOf(points: [number, number][], w: number, h: number): string
 	return points.map(([x, y], i) => `${i ? 'L' : 'M'}${(x * w).toFixed(1)},${(y * h).toFixed(1)}`).join('');
 }
 
+/** Frequencies for drawing: log-spaced and evenly spaced on the plot, merged, so neither the
+ *  narrow bass octaves nor the wide treble ones are drawn with too few points. */
+export function drawGrid(points = 240): number[] {
+	const even = Array.from({ length: points + 1 }, (_, i) => fOf(i / points));
+	return [...freqGrid(points), ...even.slice(1, -1)].sort((a, b) => a - b);
+}
+
 /** A curve for drawing: `db(f)` across the view, y clamped a little past the plot's edges. */
 export function plot(db: (f: number) => number, points = 240): [number, number][] {
-	return freqGrid(points).map((f) => [xOf(f), clamp(yOf(db(f)), -0.02, 1.02)]);
+	return drawGrid(points).map((f) => [xOf(f), clamp(yOf(db(f)), -0.02, 1.02)]);
 }

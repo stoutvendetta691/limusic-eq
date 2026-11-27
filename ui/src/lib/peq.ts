@@ -147,6 +147,21 @@ export function importName(fileName: string, taken: string[]): string {
 	}
 }
 
+/** A name for a copy of `name`: a count after a space goes up ("Bass 2" to "Bass 3"), anything
+ *  else gets " 2" ("FT1" to "FT1 2"), skipping names in `taken` (any case). Four digits or more
+ *  read as part of the name, such as a target's year ("Harman 2018" to "Harman 2018 2"). */
+export function nextName(name: string, taken: string[]): string {
+	const trimmed = name.trim() || 'Preset';
+	const m = /^(.*\S)\s+(\d{1,3})$/.exec(trimmed);
+	const base = m ? m[1] : trimmed;
+	const lower = new Set(taken.map((n) => n.toLowerCase()));
+	for (let n = m ? Number(m[2]) + 1 : 2; ; n++) {
+		const suffix = ` ${n}`;
+		const next = base.slice(0, Math.max(1, LIMITS.name - suffix.length)) + suffix;
+		if (!lower.has(next.toLowerCase())) return next;
+	}
+}
+
 /** "1.9 kHz" / "105 Hz", for the headroom notice. */
 export function hz(f: number): string {
 	return f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 0 : 1)} kHz` : `${Math.round(f)} Hz`;

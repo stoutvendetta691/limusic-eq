@@ -26,6 +26,7 @@
 	import {
 		LIMITS,
 		importName,
+		nextName,
 		parseField,
 		sameCurve,
 		statusLine,
@@ -249,6 +250,21 @@
 		}
 	}
 
+	/** Keep the edits as a new preset named after this one ("FT1 2", "Bass 3"), leaving this one as
+	 *  it was saved. The new preset becomes the selected one. */
+	async function saveAsNew(): Promise<boolean> {
+		if (!selected || !snap) return false;
+		await settle();
+		const name = nextName(selected.name, snap.presets.map((p) => p.name));
+		const now = $state.snapshot(curve) as Curve;
+		if (await commit({ kind: 'saveAs', from: selected.id, name, curve: now })) {
+			local = null;
+			notice = t('dialogs.eq.saved', { name });
+			return true;
+		}
+		return false;
+	}
+
 	async function discardChanges() {
 		const id = selected?.id;
 		if (id == null || !snap) return;
@@ -270,6 +286,17 @@
 	const plotW = $derived(Math.max(100, width - M.l - M.r));
 	const plotH = H - M.t - M.b;
 	const px = (x: number) => M.l + x * plotW;
+	/** Which frequency ticks get a label: on a narrow panel, the ones that would crowd the last
+	 *  label shown go without (their gridlines stay). */
+	const tickLabeled = $derived.by(() => {
+		let last = -Infinity;
+		return FREQ_TICKS.map((f) => {
+			const x = xOf(f) * plotW;
+			if (x - last < 30) return false;
+			last = x;
+			return true;
+		});
+	});
 	const py = (y: number) => M.t + y * plotH;
 	const inView = (f: number, g: number): [number, number] => [
 		xOf(Math.min(VIEW.fMax, Math.max(VIEW.fMin, f))),
@@ -797,11 +824,13 @@
 							{g > 0 ? `+${g}` : g}
 						</text>
 					{/each}
-					{#each FREQ_TICKS as f (f)}
+					{#each FREQ_TICKS as f, i (f)}
 						<line x1={px(xOf(f))} x2={px(xOf(f))} y1={M.t} y2={M.t + plotH} class="stroke-current text-muted-foreground/15" />
-						<text x={px(xOf(f))} y={H - 8} text-anchor="middle" class="fill-muted-foreground text-[10px] tabular-nums">
-							{shortHz(f)}
-						</text>
+						{#if tickLabeled[i]}
+							<text x={px(xOf(f))} y={H - 8} text-anchor="middle" class="fill-muted-foreground text-[10px] tabular-nums">
+								{shortHz(f)}
+							</text>
+						{/if}
 					{/each}
 					<text x={4} y={M.t + 8} class="fill-muted-foreground text-[9px]">vol</text>
 
@@ -1090,12 +1119,24 @@
 									if (id != null && !dirty) switchPreset(id);
 								}}>{t('dialogs.eq.save_and_switch')}</Button
 							>
+							<Button
+								size="xs"
+								variant="secondary"
+								disabled={busy}
+								onclick={async () => {
+									const id = switchTo;
+									if ((await saveAsNew()) && id != null) switchPreset(id);
+								}}>{t('dialogs.eq.save_as_new_and_switch')}</Button
+							>
 							<Button size="xs" variant="ghost" disabled={busy} onclick={() => switchTo != null && switchPreset(switchTo)}
 								>{t('dialogs.eq.discard_and_switch')}</Button
 							>
 							<Button size="xs" variant="ghost" onclick={() => (switchTo = null)}>{t('dialogs.eq.cancel')}</Button>
 						{:else}
 							<Button size="xs" disabled={busy || !editable} onclick={saveChanges}>{t('dialogs.eq.save')}</Button>
+							<Button size="xs" variant="secondary" disabled={busy || !editable} onclick={saveAsNew}
+								>{t('dialogs.eq.save_as_new')}</Button
+							>
 							<Button size="xs" variant="ghost" disabled={busy || !editable} onclick={discardChanges}
 								>{t('dialogs.eq.discard')}</Button
 							>

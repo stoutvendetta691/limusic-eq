@@ -1,6 +1,6 @@
 // Run: node --experimental-strip-types ui/src/lib/eqgraph.check.ts
 import {
-	VIEW, bandDb, curveDb, dragTo, fOf, flatCurve, gOf, longHz, nudge, peak, qToSlider, recommendedPreamp,
+	VIEW, bandDb, curveDb, dragTo, drawGrid, fOf, flatCurve, gOf, longHz, nudge, peak, qToSlider, recommendedPreamp,
 	shortHz, sliderToQ, wheelQ, withBandAt, xOf, yOf, zeroed
 } from './eqgraph.ts';
 import type { Band, Curve } from './peq.ts';
@@ -50,6 +50,16 @@ ok(zeroed(he400se).bands.every((b, i) => b.gain === 0 && b.freq === he400se.band
 // Scales invert, and drags stay inside the view.
 for (const f of [20, 105, 1000, 19999]) ok(near(fOf(xOf(f)), f, 1e-6), `x scale inverts at ${f}`);
 for (const g of [-24, -3.5, 0, 12]) ok(near(gOf(yOf(g)), g, 1e-9), `y scale inverts at ${g}`);
+// Spaced like Ears: each octave about 1.19 times as wide as the one below (2^0.25), and 1 kHz a
+// little over a third of the way across.
+const octave = (f: number) => xOf(2 * f) - xOf(f);
+ok(near(octave(40) / octave(20), 2 ** 0.25, 1e-9) && near(octave(8000) / octave(4000), 2 ** 0.25, 1e-9), 'Octaves widen by 2^0.25');
+ok(near(xOf(1000), 0.359, 0.001), `1 kHz sits where Ears puts it: ${xOf(1000)}`);
+ok(fOf(-0.5) >= 0 && fOf(1.2) > VIEW.fMax, 'Off-plot fractions still give a frequency');
+const grid = drawGrid(240);
+const gaps = grid.slice(1).map((f, i) => ({ dx: xOf(f) - xOf(grid[i]), oct: Math.log2(f / grid[i]) }));
+ok(near(grid[0], VIEW.fMin, 1e-9) && near(grid.at(-1)!, VIEW.fMax, 1e-6), 'The drawn curve spans the view');
+ok(gaps.every((g) => g.dx > 0 && g.dx <= 1 / 240 + 1e-12 && g.oct <= 10 / 240 + 1e-9), 'Drawn points are dense everywhere');
 ok(xOf(VIEW.fMin) === 0 && near(xOf(VIEW.fMax), 1, 1e-12) && yOf(VIEW.gMax) === 0 && yOf(VIEW.gMin) === 1, 'Edges map to edges');
 const d = dragTo(-0.3, 1.7);
 ok(d.freq === 20 && d.gain === -24, `Drags clamp: ${JSON.stringify(d)}`);
