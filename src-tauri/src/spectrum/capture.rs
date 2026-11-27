@@ -50,8 +50,13 @@ const CHANNELS: u16 = 2;
 const WAIT_MS: u32 = 20;
 /// How long the process capture may hear nothing before the app's own output is checked.
 const QUIET_BEFORE_CHECK: Duration = Duration::from_secs(2);
-/// Limusic's own session counts as playing above this peak (about -60 dBFS).
+/// Above this peak (about -60 dBFS) a capture counts as hearing sound, and Limusic's own session as
+/// playing. Not "any sample other than 0": converting silence to 16 bits adds dither of a few
+/// steps, which is how the first Windows run's process capture "heard sound" (peak 0.000) while
+/// delivering nothing, so the fallback never ran.
 const PLAYING_PEAK: f32 = 0.001;
+/// [`PLAYING_PEAK`] in 16-bit steps.
+const SOUND_STEPS: i16 = 33;
 
 /// Some captured audio, or `frames` frames of nothing.
 pub struct Block<'a> {
@@ -130,7 +135,19 @@ pub fn capture(
             && Instant::now() >= next_check
         {
             next_check = Instant::now() + Duration::from_secs(1);
-            if let Some((device, peak)) = unsafe { own_output() } {
+            let own = unsafe { own_output() };
+            if !stats.checked {
+                stats.checked = true;
+                match &own {
+                    Some((_, peak)) => tracing::info!(
+                        "spectrum: process capture quiet; Limusic's own session peak {peak:.5}"
+                    ),
+                    None => tracing::info!(
+                        "spectrum: process capture quiet; no audio session of Limusic found"
+                    ),
+                }
+            }
+            if let Some((device, peak)) = own {
                 if peak > PLAYING_PEAK {
                     tracing::warn!(
                         "spectrum: Limusic is playing (peak {peak:.3}) but the process capture \
@@ -168,6 +185,7 @@ struct Stats {
     with_sound: u64,
     peak: f32,
     heard: bool,
+    checked: bool,
 }
 
 impl Stats {
@@ -177,7 +195,7 @@ impl Stats {
             None => self.flagged_silent += 1,
             Some(samples) => {
                 let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-                if peak > 0.0 {
+                if peak > PLAYING_PEAK {
                     self.with_sound += 1;
                 }
                 self.peak = self.peak.max(peak);
@@ -187,7 +205,7 @@ impl Stats {
 
     fn summary(&self) -> String {
         format!(
-            "{} blocks, {} silent or empty, {} with sound, peak {:.3}",
+            "{} blocks, {} silent or empty, {} with sound, peak {:.5}",
             self.blocks, self.flagged_silent, self.with_sound, self.peak
         )
     }
@@ -416,7 +434,7 @@ impl Stream {
     }
 
     /// Wait for the engine (at most `WAIT_MS`), then hand over every packet it has, or a stretch
-    /// of silence if it had none. Returns whether any of it was sound (a sample other than 0).
+    /// of silence if it had none. Returns whether any of it was sound (above [`PLAYING_PEAK`]).
     unsafe fn read(&mut self, on_block: &mut impl FnMut(Block)) -> windows::core::Result<bool> {
         let channels = CHANNELS as usize;
         let woke = unsafe { WaitForSingleObject(self.packets.0, WAIT_MS) };
@@ -434,7 +452,7 @@ impl Stream {
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null();
             if !silent {
                 let raw = unsafe { std::slice::from_raw_parts(data as *const i16, n * channels) };
-                sound |= raw.iter().any(|&s| s != 0);
+                sound |= raw.iter().any(|&s| s.unsigned_abs() > SOUND_STEPS as u16);
                 self.samples.clear();
                 self.samples.extend(raw.iter().map(|&s| s as f32 / 32_768.0));
             }
