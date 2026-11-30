@@ -363,3 +363,20 @@ Spectrum switch and drawing, `realfft` and the extra `windows` features in `src-
 | `pnpm check` (ui) | 0 errors, 0 warnings |
 | `pnpm test` (ui) | 34/34 self-checks |
 | `pnpm build` (ui), plain and with `VITE_LIMUSIC_PORTABLE=1` | built |
+
+## Following Limusic releases automatically (2026-11-30)
+
+`scripts/peq-follow-upstream.sh`, `scripts/peq-follow-upstream.ps1` and
+`.github/workflows/peq-follow-upstream.yml` replay the PEQ commits onto the newest Limusic release
+and build the portable ZIP from it (see `docs/PEQ.md`, "Following Limusic releases").
+
+| Check | Result |
+|---|---|
+| Replay onto v1.5.0-rc.3 (26 commits from v1.5.0-rc.2) | applies cleanly; pin and README updated; bundle and patch written |
+| On the replayed tree: `cargo check --locked -p limusic-app` | builds |
+| On the replayed tree: `cargo test --locked -p limusic-app --lib -- peq autoeq` | 21 passed |
+| On the replayed tree: `pnpm check`, `pnpm test` (ui) | 0 errors; 34/34 |
+| Run again on the result | "already on v1.5.0-rc.3", exit 0 |
+| A made-up upstream tag that edits a line the PEQ changes | stops at the first PEQ commit, names `crates/player/src/lib.rs`, leaves the branch as it was, exit 2, summary written |
+| Workflow file | parses as YAML; not run here (needs GitHub) |
+| PowerShell wrapper | not run here (no PowerShell on Linux) |

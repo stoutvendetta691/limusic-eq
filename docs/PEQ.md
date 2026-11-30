@@ -231,3 +231,28 @@ unknown.
 ## Portable build
 
 See `docs/BUILD-PLATFORMS.md`, section "Portable ZIP", and `README-portable.md` for users.
+
+## Following Limusic releases
+
+The PEQ is a series of commits on top of one Limusic tag, the one in `build/portable-inputs.json`
+(`upstream.tag`). `scripts/peq-follow-upstream.sh` replays that series onto a newer release:
+
+1. Fetch upstream's `v*` tags and pick the newest in version order (`v1.5.0-rc.3` sorts before
+   `v1.5.0`); `--channel stable` skips tags with a suffix, `--tag` names one.
+2. `git rebase --onto <new tag> <old tag>` on a new branch, `peq-on-<version>`. On a conflict it
+   aborts, leaves the branch as it was, names the commit and files, and exits 2.
+3. Record the new tag and commit in `build/portable-inputs.json` and the version in
+   `README-portable.md`, commit that, and write `dist/limusic-peq-<version>.bundle` and `.patch`.
+
+`.github/workflows/peq-follow-upstream.yml` runs it every day and on demand: a Linux job replays
+and checks whether that release already has a ZIP among the repository's unexpired artifacts; if
+not, a Windows job replays the same tag and runs `scripts/build-portable.ps1`, and the ZIP is
+attached to the run as `Limusic-PEQ-<tag>-win-x64-portable`. Nothing is pushed. Scheduled runs
+need the workflow on the default branch, so the fork's default branch should be `peq`.
+`scripts/peq-follow-upstream.ps1` runs the same replay on a Windows PC with Git for Windows'
+bash, and `-Build` then builds the ZIP there.
+
+A replay that applies cleanly can still fail to build when upstream changed something the PEQ
+code calls; the build log shows it. Either way the fix is a person (or Claude) carrying the
+commits onto the new tag by hand, and then the base in `build/portable-inputs.json` moves with
+them.
