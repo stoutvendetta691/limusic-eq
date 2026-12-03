@@ -143,8 +143,29 @@
 	});
 	// A reopened panel shows the latest state, whatever Settings did meanwhile.
 	$effect(() => {
-		if (open) api.getPeqState().then(took, () => {});
+		if (open) {
+			api.getPeqState().then(took, () => {});
+			api.getSettings().then((s) => (swap = s.swap_channels === 'true'), () => {});
+		}
 	});
+
+	// ---- Left/right swap: a player setting of its own, applied at once (not part of a preset). ----
+
+	let swap = $state(false);
+	let swapBusy = $state(false);
+	async function setSwap(on: boolean) {
+		const was = swap;
+		swap = on;
+		swapBusy = true;
+		try {
+			await api.setSetting('swap_channels', on ? 'true' : 'false');
+		} catch (e) {
+			swap = was;
+			failure = String(e);
+		} finally {
+			swapBusy = false;
+		}
+	}
 
 	// ---- Changes: one at a time, each against the revision the previous one produced. ----
 
@@ -675,6 +696,16 @@
 				</Dialog.Description>
 			</div>
 			<div class="flex shrink-0 items-center gap-3 pr-8">
+				<label class="flex items-center gap-1.5 text-xs text-muted-foreground" title={t('dialogs.eq.swap_hint')}>
+					<Switch
+						aria-label={t('dialogs.eq.swap_hint')}
+						checked={swap}
+						disabled={swapBusy}
+						onCheckedChange={setSwap}
+					/>
+					{t('dialogs.eq.swap')}
+				</label>
+				<span class="h-4 w-px bg-border" aria-hidden="true"></span>
 				{#if snap}
 					<span role="status" class="max-w-56 truncate text-xs font-medium {statusClass}" title={snap.detail ?? ''}>
 						{statusLine(snap.status)}{dirty ? ` · ${t('dialogs.eq.unsaved')}` : ''}

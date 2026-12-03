@@ -1251,6 +1251,11 @@ pub fn run() {
                 let st = app_state.clone();
                 let handle = handle.clone();
                 tauri::async_runtime::spawn(async move {
+                    if st.db.get_setting("swap_channels").as_deref() == Some("true") {
+                        if let Err(e) = st.player.set_channel_swap(true) {
+                            tracing::error!("left/right swap could not be restored: {e}");
+                        }
+                    }
                     peq.restore(&handle).await;
                     st.restore_queue().await;
                     st.play_on_start().await;

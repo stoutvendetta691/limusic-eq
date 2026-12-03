@@ -28,8 +28,16 @@ and the Parametric EQ section in Settings. A change in either shows in the other
 The EQ is the last stage of mpv's `af` chain:
 
 ```
-normalization gain (with its own limiter) → reverb → rubberband (tempo/pitch) → @peq
+normalization gain (with its own limiter) → reverb → rubberband (tempo/pitch) → @swap → @peq
 ```
+
+`@swap` is there only while **Swap L/R** (in the EQ panel's header) is on. It is
+`aformat=channel_layouts=stereo,channelmap=map=FR-FL|FL-FR`: samples move between channels and are
+never computed on, so the output is the input with left and right exchanged, bit for bit (tested,
+also with the EQ on). `aformat` lets stereo through untouched; a mono track becomes stereo first
+(the same as without the swap), and a multichannel track is mixed down to stereo while the swap is
+on. It sits before the EQ so the EQ sees each channel as it reaches each ear. It is the player
+setting `swap_channels`, applied right away and restored at start, independent of EQ presets.
 
 `@peq` is one labelled lavfi graph:
 

@@ -392,7 +392,7 @@ pub async fn get_queue(state: St<'_>) -> Result<serde_json::Value, String> {
 /// `visitor_data`) and internal blobs (`queue_json`, `queue_index`, `queue_position`) never cross
 /// into the webview: they'd otherwise ship the login credential to the renderer on every open, and
 /// the webview can't overwrite them either.
-const UI_SETTINGS: [&str; 34] = [
+const UI_SETTINGS: [&str; 35] = [
     "volume",
     "proxy",
     "quality",
@@ -427,6 +427,7 @@ const UI_SETTINGS: [&str; 34] = [
     "crossfade",
     "crossfade_secs",
     "locale",
+    "swap_channels",
 ];
 
 /// Resolve the music video for `video_id` and hand back a `limusicvideo://` URL the player view
@@ -598,6 +599,11 @@ pub async fn set_setting(
             Ok(())
         };
         res.map_err(|e| format!("autostart: {e}"))?;
+    }
+    // Left and right swapped (PEQ fork). Applied before it is stored, so a refusal leaves the
+    // setting as it was.
+    if key == "swap_channels" {
+        state.player.set_channel_swap(value == "true").map_err(|e| format!("swap: {e}"))?;
     }
     state.db.set_setting(&key, &value);
     // A music video track already playing gets its picture now rather than from the next track.

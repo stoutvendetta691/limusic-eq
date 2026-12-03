@@ -12,8 +12,11 @@
 #   scripts/peq-follow-upstream.sh --channel stable       newest release without a -rc/-beta suffix
 #   scripts/peq-follow-upstream.sh --tag v1.5.0-rc.3      that release
 #
-# Exit codes: 0 done (or already on that release), 2 the PEQ commits conflict with the release
-# (the branch is left as it was; the message names the commit and files), 1 anything else.
+# If one commit clashes with the release, the whole series is tried again as a single change (so a
+# clash with code that a later PEQ commit removed does not stop it).
+#
+# Exit codes: 0 done (or already on that release), 2 the PEQ conflicts with the release even as one
+# change (the branch is left as it was; the message names the commit and files), 1 anything else.
 # GitHub Actions: --github-output "$GITHUB_OUTPUT" writes tag, version, branch and changed, and a
 # conflict is also written to $GITHUB_STEP_SUMMARY.
 set -euo pipefail
@@ -28,7 +31,7 @@ while [ $# -gt 0 ]; do
         --channel) channel="${2:-}"; shift 2 ;;
         --upstream) upstream="${2:-}"; shift 2 ;;
         --github-output) github_output="${2:-}"; shift 2 ;;
-        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
 done
@@ -90,26 +93,39 @@ fi
 git merge-base --is-ancestor "refs/tags/$base" HEAD || fail "This branch is not built on $base; check out the PEQ branch."
 
 start="$(git rev-parse --abbrev-ref HEAD)"
+head="$(git rev-parse HEAD)"
 count="$(git rev-list --count "refs/tags/$base..HEAD")"
 echo "==> Replaying $count PEQ commits from $base onto $tag (branch $branch)"
 git checkout --quiet -B "$branch" HEAD
 if ! git rebase --quiet --onto "$target" "refs/tags/$base" "$branch"; then
-    files="$(git diff --name-only --diff-filter=U || true)"
+    # One commit can clash with the release even though the PEQ as a whole does not, for example
+    # code that a later PEQ commit removed again. Try the whole PEQ as one change instead.
     stopped="$(git log -1 --format='%h %s' REBASE_HEAD 2>/dev/null || echo 'unknown commit')"
     git rebase --abort || true
-    git checkout --quiet "$start" 2>/dev/null || true
-    git branch -D "$branch" >/dev/null 2>&1 || true
-    {
-        echo "The PEQ commits do not apply cleanly to Limusic $tag."
-        echo "Stopped at: $stopped"
-        echo "Files that conflict:"
-        printf '  %s\n' $files
-        echo "Nothing was changed. Ask Claude to carry the EQ onto $tag, with this message."
-    } >&2
-    summary "## PEQ does not apply to Limusic $tag" "" "Stopped at \`$stopped\`." "" "Files that conflict:" \
-        "$(printf -- '- `%s`\n' $files)" "" "Nothing was built. Ask Claude to carry the EQ onto $tag, with this message."
-    output changed conflict
-    exit 2
+    echo "    Commit $stopped clashes; applying the $count commits as one change instead."
+    squashed="$(git commit-tree "$head^{tree}" -p "refs/tags/$base" \
+        -m "PEQ for Limusic $tag" \
+        -m "The $count PEQ commits $base..$(git rev-parse --short "$head"), applied as one change by scripts/peq-follow-upstream.sh.")"
+    git checkout --quiet -B "$branch" "$target"
+    if ! git cherry-pick "$squashed" >/dev/null; then
+        files="$(git diff --name-only --diff-filter=U || true)"
+        git cherry-pick --abort || true
+        git checkout --quiet "$start" 2>/dev/null || true
+        git branch -D "$branch" >/dev/null 2>&1 || true
+        {
+            echo "The PEQ does not apply cleanly to Limusic $tag."
+            echo "Commit by commit it stopped at: $stopped"
+            echo "Files that conflict (the PEQ as one change):"
+            printf '  %s\n' $files
+            echo "Nothing was changed. Ask Claude to carry the EQ onto $tag, with this message."
+        } >&2
+        summary "## PEQ does not apply to Limusic $tag" "" "Commit by commit it stopped at \`$stopped\`." "" \
+            "Files that conflict (the PEQ as one change):" "$(printf -- '- `%s`\n' $files)" "" \
+            "Nothing was built. Ask Claude to carry the EQ onto $tag, with this message."
+        output changed conflict
+        exit 2
+    fi
+    summary "Applied the PEQ to Limusic $tag as one change (commit by commit it stopped at \`$stopped\`)."
 fi
 
 # Record the new base, so the build info, the README and the next run know it.

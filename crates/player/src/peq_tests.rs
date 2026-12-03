@@ -579,3 +579,103 @@ fn tune_on_a_cold_deck_only_updates_the_option() {
     p.tune_peq(None).unwrap();
     assert_eq!(p.peq(), None);
 }
+
+/// 32-bit float WAV at `rate` with one entry of `channels` per channel (all the same length).
+fn float_wav_channels(path: &Path, rate: u32, channels: &[Vec<f32>]) {
+    let count = channels.len() as u16;
+    let frames = channels[0].len();
+    let bytes = (frames * 4 * channels.len()) as u32;
+    let mut data = Vec::with_capacity(bytes as usize + 44);
+    data.extend_from_slice(b"RIFF");
+    data.extend_from_slice(&(bytes + 36).to_le_bytes());
+    data.extend_from_slice(b"WAVEfmt \x10\0\0\0\x03\0");
+    data.extend_from_slice(&count.to_le_bytes());
+    data.extend_from_slice(&rate.to_le_bytes());
+    data.extend_from_slice(&(rate * 4 * count as u32).to_le_bytes());
+    data.extend_from_slice(&(4 * count).to_le_bytes());
+    data.extend_from_slice(b"\x20\0data");
+    data.extend_from_slice(&bytes.to_le_bytes());
+    for n in 0..frames {
+        for channel in channels {
+            data.extend_from_slice(&channel[n].to_le_bytes());
+        }
+    }
+    std::fs::write(path, data).unwrap();
+}
+
+/// Two different noises, so a swap can't pass by accident.
+fn noise_pair(frames: usize) -> Vec<Vec<f32>> {
+    [7u32, 1_234_567].iter().map(|&start| {
+        let mut seed = start;
+        (0..frames)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+            })
+            .collect()
+    })
+    .collect()
+}
+
+#[test]
+fn channel_swap_moves_every_sample_bit_for_bit() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("pair.wav");
+    float_wav_channels(&input, 48_000, &noise_pair(48_000));
+    let (left, right) = render(dir.path(), &input, 48_000, |_| {});
+    assert_ne!(left, right);
+    let swapped = render(dir.path(), &input, 48_000, |p| p.set_channel_swap(true).unwrap());
+    assert!(swapped.0 == right && swapped.1 == left, "the swap changed sample values");
+    // Off again is the untouched baseline.
+    let toggled = render(dir.path(), &input, 48_000, |p| {
+        p.set_channel_swap(true).unwrap();
+        p.set_channel_swap(false).unwrap();
+    });
+    assert!(toggled == (left, right), "swap off must leave the samples bit-identical");
+}
+
+#[test]
+fn channel_swap_with_the_eq_is_the_eq_on_swapped_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let pair = noise_pair(48_000);
+    let input = dir.path().join("pair.wav");
+    float_wav_channels(&input, 48_000, &pair);
+    let swapped_input = dir.path().join("swapped.wav");
+    float_wav_channels(&swapped_input, 48_000, &[pair[1].clone(), pair[0].clone()]);
+    let chain = dsp::filter_chain(&fixture("synthetic-12-bands.txt"));
+    let expected = render(dir.path(), &swapped_input, 48_000, |p| p.set_peq(chain.clone()).unwrap());
+    let both = render(dir.path(), &input, 48_000, |p| {
+        p.set_peq(chain.clone()).unwrap();
+        p.set_channel_swap(true).unwrap();
+    });
+    assert!(both == expected, "swap plus EQ differs from the EQ on swapped input");
+}
+
+#[test]
+fn channel_swap_plays_mono_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("mono.wav");
+    float_wav_channels(&input, 48_000, &noise_pair(48_000)[..1]);
+    let plain = render(dir.path(), &input, 48_000, |_| {});
+    let swapped = render(dir.path(), &input, 48_000, |p| p.set_channel_swap(true).unwrap());
+    assert!(!plain.0.is_empty() && plain.0 == plain.1);
+    assert!(swapped == plain, "a mono file must sound the same with the swap on");
+}
+
+#[test]
+fn channel_swap_sits_before_the_eq_and_keeps_other_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, first, _) = player_with_effects(dir.path());
+    let af = || p.mpv().get_property::<String>("af").unwrap();
+    let before = af();
+    p.set_channel_swap(true).unwrap();
+    assert!(p.channel_swap());
+    let now = af();
+    assert!(now.contains("@swap") && now.contains("rubberband"), "{now}");
+    assert!(now.find("@swap").unwrap() < now.find("@peq").unwrap(), "swap must precede the EQ: {now}");
+    p.set_peq(None).unwrap();
+    p.set_peq(Some(first)).unwrap();
+    assert!(af().contains("@swap"), "EQ changes must keep the swap: {}", af());
+    p.set_channel_swap(false).unwrap();
+    assert_eq!(af(), before);
+}

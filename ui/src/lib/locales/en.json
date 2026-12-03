@@ -1280,6 +1280,8 @@
 			"open": "Equalizer",
 			"tip": "Boosting a band raises the volume. Keep the preamp at or below the recommended level to avoid clipping.",
 			"enable": "Equalizer on or off",
+			"swap": "Swap L/R",
+			"swap_hint": "Swap the left and right channels. Samples are only moved, never changed, so nothing is lost. Works with the equalizer on or off.",
 			"off_hint": "The equalizer is off. Switch it on to hear your changes.",
 			"graph_label": "Equalizer curve. Drag a dot to move a band, scroll on it to change its width, double-click empty space to add a band.",
 			"guide": "Drag a dot: left and right is frequency, up and down is gain (hold Shift for one direction). Scroll on a dot to narrow or widen it. Double-click to add a band.",

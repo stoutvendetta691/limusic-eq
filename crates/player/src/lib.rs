@@ -152,6 +152,18 @@ struct AudioFilters {
     /// The parametric EQ's `@peq` entry (see [`peq::filter_chain`]), last in the chain. It
     /// corrects the headphones, not the music, so it sits after every effect, nearest the output.
     peq: Option<Arc<str>>,
+    /// Left and right swapped ([`SWAP_FILTER`]), just before the EQ: the EQ corrects the
+    /// headphones, so it should see the channels as they reach each ear.
+    swap: bool,
+}
+
+/// Swaps left and right by moving samples between channels: no gain, no mixing, no resampling,
+/// so every sample comes out bit for bit as it went in. `aformat` passes stereo through untouched
+/// and makes anything else stereo first, so `channelmap` always has an FL and an FR to swap.
+const SWAP_GRAPH: &str = "aformat=channel_layouts=stereo,channelmap=map=FR-FL|FL-FR:channel_layout=stereo";
+
+fn swap_filter() -> String {
+    format!("@swap:lavfi=graph=%{}%{SWAP_GRAPH}", SWAP_GRAPH.len())
 }
 
 /// Session reverb controls. Dry and wet are independent signal levels, not a crossfade.
@@ -465,6 +477,7 @@ impl Player {
                 semitones: 0,
                 reverb: Reverb::default(),
                 peq: None,
+                swap: false,
             }),
             speed_bits: AtomicU64::new(1.0_f64.to_bits()),
             a: a.clone(),
@@ -1010,6 +1023,31 @@ impl Player {
         Err(PeqError { reason, left: PeqFallback::Unknown })
     }
 
+    /// Swap the left and right channels on both decks (see [`SWAP_GRAPH`]), leaving every other
+    /// filter as it was. If either deck refuses, both go back to what they had.
+    pub fn set_channel_swap(&self, on: bool) -> Result<(), Error> {
+        let mut af = self.decks.af.lock().unwrap();
+        if af.swap == on {
+            return Ok(());
+        }
+        let previous = af.clone();
+        let wanted = AudioFilters { swap: on, ..previous.clone() };
+        let on_both = |filters: &AudioFilters| {
+            (0..2).try_for_each(|deck| apply_filters(&self.decks, deck, filters))
+        };
+        if let Err(e) = on_both(&wanted) {
+            let _ = on_both(&previous);
+            return Err(e);
+        }
+        *af = wanted;
+        Ok(())
+    }
+
+    /// Whether left and right are swapped.
+    pub fn channel_swap(&self) -> bool {
+        self.decks.af.lock().unwrap().swap
+    }
+
     /// [`Self::set_peq`] for a change that may be made many times a second (a band being
     /// dragged). When only values differ from what each deck holds (see [`peq::dsp::retune`]),
     /// they are sent to the running filters with `af-command`: no rebuild, so no gap, no click,
@@ -1204,6 +1242,12 @@ fn apply_filters_with(
         }
         chain.push_str(&stretch);
     }
+    if af.swap {
+        if !chain.is_empty() {
+            chain.push(',');
+        }
+        chain.push_str(&swap_filter());
+    }
     if let Some(peq) = &af.peq {
         if !chain.is_empty() {
             chain.push(',');
@@ -1233,7 +1277,7 @@ fn set_filter_chain_with(mpv: &Mpv, chain: &str, probe: bool) -> Result<(), libm
     // `af set` initializes the graph and reports failure; writing the `af` property does not.
     // Cold decks only store the chain; probe effect graphs before accepting them.
     let needs_probe =
-        chain.contains("@reverb") || chain.contains("@peq") || chain.contains(pitch_filter());
+        chain.contains("@reverb") || chain.contains("@peq") || chain.contains("@swap") || chain.contains(pitch_filter());
     if probe && needs_probe && mpv.get_property::<MpvNode>("audio-out-params").is_err() {
         validate_lavfi(chain)?;
     }

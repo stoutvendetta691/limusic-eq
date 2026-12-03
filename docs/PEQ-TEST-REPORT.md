@@ -380,3 +380,24 @@ and build the portable ZIP from it (see `docs/PEQ.md`, "Following Limusic releas
 | A made-up upstream tag that edits a line the PEQ changes | stops at the first PEQ commit, names `crates/player/src/lib.rs`, leaves the branch as it was, exit 2, summary written |
 | Workflow file | parses as YAML; not run here (needs GitHub) |
 | PowerShell wrapper | not run here (no PowerShell on Linux) |
+
+## Limusic 1.5.0-rc.5 and Swap L/R (2026-12-03)
+
+The follow-upstream run for v1.5.0-rc.5 stopped: replayed commit by commit, the spectrum commit
+(598f0e48, removed again two commits later) clashed with rc.5 in `Cargo.lock` and
+`src-tauri/Cargo.toml`. The PEQ as a whole has no such clash, so the script now tries the whole
+series as one change when a single commit clashes, and only reports a conflict when that fails too.
+
+| Check | Result |
+|---|---|
+| Replay onto v1.5.0-rc.5 | commit by commit stops at 598f0e48; as one change applies cleanly |
+| On the replayed tree: `cargo check --locked -p limusic-app` | builds |
+| On the replayed tree: `cargo test --locked -p player` | all passed, including the EQ and swap tests |
+| On the replayed tree: `cargo test --locked -p limusic-app peq` | passed |
+| On the replayed tree: `pnpm check`, `pnpm test` (ui) | 0 errors; all self-checks passed |
+| Swap: two different noises, rendered through libmpv to float | left and right exchanged, every sample identical |
+| Swap on, then off | bit-identical to never switching it on |
+| Swap with the 12-band EQ | identical to the EQ on a file with the channels swapped beforehand |
+| Swap on a mono file | plays; same output as without the swap |
+| Swap and other effects | `@swap` before `@peq`; pitch kept; EQ changes keep the swap; off restores the old chain exactly |
+| Panel switch (mock harness, light and dark) | toggles, writes `swap_channels`, no console errors |
